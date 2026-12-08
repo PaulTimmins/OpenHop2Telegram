@@ -152,6 +152,7 @@ class Config:
     device_clock_tolerance: float
     advert_cooldown: float
     sync_config_path: str
+    sync_status_path: str
     proptest_enabled: bool
     proptest_channel: str
     proptest_interval: float
@@ -277,6 +278,11 @@ class Config:
             advert_cooldown=float(os.getenv("ADVERT_COOLDOWN", "60")),
             sync_config_path=os.getenv(
                 "TIME_SYNC_CONFIG", "time_sync.json"
+            ).strip(),
+            # Shared with scripts/sync_node_time.py: it records each run here,
+            # and reads the chat-report setting that /clocks writes.
+            sync_status_path=os.getenv(
+                "TIME_SYNC_STATUS", "timesync_status.json"
             ).strip(),
             # Off by default: unlike the other features this one transmits on
             # a schedule, which is not something to switch on for someone.

@@ -17,6 +17,7 @@ from .coordination import Coordinator
 from .nodes import SeenNodes, describe, type_code
 from .proptest import ProbeLog, format_probe, parse_probe
 from .provisioning import ensure_device_clock
+from .syncstatus import SyncStatus
 from .wardriving import WardriverLog, format_alert, parse_sighting
 from .telegram import TelegramClient
 
@@ -159,6 +160,7 @@ class Bridge:
                 proptest_status=self.proptest_status,
                 advert_cooldown=config.advert_cooldown,
                 send_lock=self._send_lock,
+                sync_status=SyncStatus(config.sync_status_path),
             )
             if config.commands_enabled
             else None

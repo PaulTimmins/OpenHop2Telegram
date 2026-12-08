@@ -21,6 +21,7 @@ import json
 import logging
 import pathlib
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
@@ -32,6 +33,7 @@ from relay.coordination import Coordinator  # noqa: E402
 from relay.metrics import MetricsCollector, MetricsWriter  # noqa: E402
 from relay.nodes import SeenNodes, remove_superseded_contacts  # noqa: E402
 from relay.provisioning import ensure_device_clock  # noqa: E402
+from relay.syncstatus import SyncStatus  # noqa: E402
 from relay.telegram import TelegramClient  # noqa: E402
 from relay.timesync import (  # noqa: E402
     NodeResult,
@@ -82,6 +84,12 @@ def parse_args() -> argparse.Namespace:
         "--store",
         default=None,
         help="path to the relay's node store (default: SEEN_NODES_FILE)",
+    )
+    p.add_argument(
+        "--status-file",
+        default=None,
+        help="where to record this run for /clocks, and where to read the "
+        "chat-report setting it writes (default: TIME_SYNC_STATUS)",
     )
     p.add_argument(
         "--host",
@@ -225,16 +233,27 @@ def load_sync_config(path: str) -> SyncConfig:
 async def run(args: argparse.Namespace) -> int:
     cfg = Config.from_env()
     sync_cfg = load_sync_config(args.config)
+    started = time.time()
+    status = SyncStatus(args.status_file or cfg.sync_status_path)
 
     # An empty list is still valid when discovered nodes are being sampled.
     if not sync_cfg.nodes and not sync_cfg.metrics_for_known_nodes:
         if sync_cfg.problems:
             # Nothing left to check, but something was asked for: say what
             # was unreadable rather than exit 0 as though all was well.
-            print(summarise([
+            unusable = [
                 NodeResult(label, "error", detail=reason)
                 for label, reason in sync_cfg.problems
-            ]))
+            ]
+            report = summarise(unusable)
+            print(report)
+            # Still a run, and the one most worth being able to ask about.
+            status.record_run(
+                report=report,
+                results=unusable,
+                started=started,
+                dry_run=args.dry_run,
+            )
             log.error("Nothing could be checked; no entry in %s was usable.",
                       args.config)
             return 1
@@ -380,7 +399,18 @@ async def run(args: argparse.Namespace) -> int:
 
     failed = [r for r in results if not r.ok]
 
-    if args.notify and (failed or not args.quiet_when_ok):
+    # Record the run before deciding whether to announce it. /clocks must be
+    # able to answer "how did the last one go" precisely when the chat was
+    # told nothing -- that is the whole point of being able to quieten it.
+    status.record_run(
+        report=report, results=results, started=started, dry_run=args.dry_run
+    )
+
+    if status.should_notify(
+        failed=bool(failed),
+        notify_flag=args.notify,
+        quiet_when_ok=args.quiet_when_ok,
+    ):
         header = "\U0001F551 Node clock check"
         if args.dry_run:
             header += " (dry run)"

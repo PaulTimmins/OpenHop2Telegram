@@ -919,6 +919,31 @@ Run it once by hand with `sudo systemctl start openhop-timesync.service`. The
 unit sets `SuccessExitStatus=0 1` so a node that's out of tolerance is reported
 without marking the unit failed.
 
+### Turning the chat report down
+
+Every run is recorded to `TIME_SYNC_STATUS` (default `timesync_status.json`)
+whether or not it was announced, so `/clocks` can always answer "how did the
+last one go" — even when the chat was told nothing. That's the point: quieting
+the reports costs you noise, not the record.
+
+```
+/clocks          last run, and the current setting
+/clocks on       report every run
+/clocks quiet    report only when something needs attention
+/clocks off      never report
+/clocks default  whatever the scheduled run's own flags say
+```
+
+`/timesync` is an alias. The setting lives in the status file, so it takes
+effect on the next scheduled run without editing the unit or reloading
+systemd, and it survives a restart of either process.
+
+`--notify` still gates everything. A run started by hand without it stays
+silent no matter what `/clocks` is set to, so a terminal run can't surprise
+the chat. The two processes must point at the same `TIME_SYNC_STATUS` file;
+each merges its own keys rather than writing the file wholesale, since the
+relay owns the setting and the script owns the run.
+
 ## Wardriver alerts
 
 Watches a channel (default `wardriving`) and posts when a wardriver turns up

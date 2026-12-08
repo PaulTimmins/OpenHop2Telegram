@@ -17,7 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .nodes import ago
+from .nodes import ago, duration
+from .syncstatus import MODE_WORDS, describe_mode
 
 log = logging.getLogger("relay.commands")
 
@@ -66,11 +67,14 @@ COMMANDS: tuple[Command, ...] = (
             "[local]"),
     Command("proptest", "_proptest", "probe delivery from each relay",
             "[hours]"),
+    Command("clocks", "_clocks", "last clock check, and how often it reports",
+            "[on|quiet|off]"),
     Command("help", "_help", "list commands"),
     # Aliases and /start answer, but aren't published: Telegram shows /start
     # for every bot already, and duplicate entries just clutter autocomplete.
     Command("trace", "_traceroute", "alias for /traceroute", alias_of="traceroute"),
     Command("prop", "_proptest", "alias for /proptest", alias_of="proptest"),
+    Command("timesync", "_clocks", "alias for /clocks", alias_of="clocks"),
     Command("start", "_help", "alias for /help", alias_of="help"),
 )
 
@@ -309,6 +313,7 @@ class CommandRouter:
         advert_cooldown: float = 60.0,
         send_lock: Any = None,
         request_timeout: float = 30.0,
+        sync_status: Any = None,
     ):
         self._store = store
         self._tg = telegram
@@ -323,6 +328,9 @@ class CommandRouter:
         self._proptest_interval = proptest_interval
         self._proptest_status = proptest_status
         self._advert_cooldown = advert_cooldown
+        # Written by scripts/sync_node_time.py; /clocks reads it and writes
+        # back only the chat-report setting.
+        self._sync_status = sync_status
         # Shared with the beacon, which briefly changes the node's flood scope.
         self._send_lock = send_lock
         self._last_advert = 0.0
@@ -363,6 +371,65 @@ class CommandRouter:
 
     async def _help(self, args: str) -> None:
         await self._say(HELP)
+
+    # --- /clocks ----------------------------------------------------------
+
+    async def _clocks(self, args: str) -> None:
+        """How the last scheduled clock check went, and how loud it is.
+
+        The run is recorded whether or not it was announced, so turning the
+        chat reports off costs visibility in the chat, not the record.
+        """
+        status = self._sync_status
+        if status is None:
+            await self._say(
+                "Clock check status isn't available: this relay has no "
+                "status file configured (TIME_SYNC_STATUS)."
+            )
+            return
+
+        word = args.strip().lower().split()[0] if args.strip() else ""
+        if word:
+            if word not in MODE_WORDS:
+                await self._say(
+                    f"Don't know {word!r}.\n"
+                    f"/clocks on — report every run\n"
+                    f"/clocks quiet — only when something needs attention\n"
+                    f"/clocks off — never report\n"
+                    f"/clocks default — whatever the schedule was set up with"
+                )
+                return
+            mode = MODE_WORDS[word]
+            status.set_report_mode(mode)
+            await self._say(f"🕑 Clock check reports: {describe_mode(mode)}.")
+            return
+
+        lines = []
+        run = status.last_run()
+        if not run:
+            lines.append(
+                "🕑 No clock check recorded yet — the scheduled run writes one "
+                "each time it finishes."
+            )
+        else:
+            finished = run.get("finished")
+            when = f"{ago(finished)} ago" if finished else "at an unknown time"
+            took = run.get("duration") or 0
+            took = f", took {duration(took)}" if took else ""
+            dry = " (dry run)" if run.get("dry_run") else ""
+            failed = run.get("failed") or 0
+            lines.append(
+                f"🕑 {'⚠️ ' if failed else ''}Last clock check — {when}{took}{dry}"
+            )
+            report = (run.get("report") or "").strip()
+            if report:
+                lines.append("")
+                lines.append(report)
+
+        lines.append("")
+        lines.append(f"Chat reports: {describe_mode(status.report_mode())}")
+        lines.append("Change with /clocks on | quiet | off | default")
+        await self._say("\n".join(lines))
 
     # --- /nodes -----------------------------------------------------------
 

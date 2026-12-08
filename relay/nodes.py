@@ -51,6 +51,17 @@ TYPE_EMOJI = {
 }
 
 
+def duration(seconds: Optional[float]) -> str:
+    """A span, in the coarsest unit that still says it."""
+    if not seconds or seconds < 0:
+        return "0s"
+    delta = int(seconds)
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if delta >= size:
+            return f"{delta // size}{unit}"
+    return f"{delta}s"
+
+
 def ago(epoch: Optional[float]) -> str:
     """How long ago an epoch was, in the coarsest unit that still says it."""
     if not epoch:
@@ -58,10 +69,7 @@ def ago(epoch: Optional[float]) -> str:
     delta = int(time.time() - float(epoch))
     if delta < 0:
         return "just now"
-    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
-        if delta >= size:
-            return f"{delta // size}{unit}"
-    return f"{delta}s"
+    return duration(delta)
 
 
 def type_code(contact: dict) -> str:
