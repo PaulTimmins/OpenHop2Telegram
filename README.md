@@ -5,11 +5,13 @@ chat. Messages posted on a mesh channel (default: **General**) are relayed into 
 Telegram chat, and replies in that Telegram chat are sent back out onto the same
 mesh channel.
 
-> **Heads up:** this was vibecoded — written quickly with an AI assistant. The
-> API calls were checked against the installed `meshcore` library and the config
-> and message-formatting logic were smoke-tested, but it has **not** been run
-> against real hardware or a live Telegram chat, and there are no automated
-> tests. Treat it as a starting point and verify it in your own setup.
+> **Heads up:** this was vibecoded — written with an AI assistant rather than by
+> hand. It has since been run in earnest: it relays a live Telegram chat through
+> real OpenHop hardware, and protocol details were checked against the installed
+> `meshcore` library and upstream MeshCore firmware source rather than against
+> documentation. What it does **not** have is an automated test suite — changes
+> were verified by hand and against live on-air traffic. Verify it in your own
+> setup.
 
 It connects to the node as a **MeshCore companion client over TCP** — the same
 protocol the phone/desktop companion apps use — so it can both read channel
