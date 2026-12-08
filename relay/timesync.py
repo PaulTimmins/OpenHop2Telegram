@@ -63,6 +63,16 @@ class NodeResult:
         return self.status in ("ok", "corrected", "skipped")
 
 
+def _entry_label(entry: Any, index: int) -> str:
+    """Something to call a node entry that couldn't be parsed."""
+    if isinstance(entry, dict):
+        for key in ("name", "pubkey"):
+            value = str(entry.get(key, "")).strip()
+            if value:
+                return value
+    return f"node #{index}"
+
+
 @dataclass
 class NodeSpec:
     """One managed node from the config file."""
@@ -74,16 +84,36 @@ class NodeSpec:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "NodeSpec":
+        if not isinstance(raw, dict):
+            raise TimeSyncError(
+                f"expected an object with 'name' or 'pubkey', got {raw!r}"
+            )
         name = str(raw.get("name", "")).strip()
         pubkey = str(raw.get("pubkey", "")).strip()
         if not name and not pubkey:
             raise TimeSyncError("each node needs a 'name' or a 'pubkey'")
+
         if pubkey and not _HEX_RE.fullmatch(pubkey):
-            raise TimeSyncError(
-                f"pubkey {pubkey!r} is not a hex key prefix. Use \"name\" for an "
-                f"advertised node name, or \"pubkey\" for hex digits like "
-                f"\"a3f9c1\" (an even number of them)"
-            )
+            # A key is hex by definition, so this is a name in the wrong field
+            # -- the usual slip. Read it as one rather than refuse the entry,
+            # and say so, because the file still wants fixing. If there is a
+            # real name too, that one wins and the bad key is dropped.
+            if name:
+                log.warning(
+                    "Node %r: ignoring pubkey %r, which is not hex. Remove it, "
+                    "or replace it with hex digits like \"a3f9c1\".",
+                    name,
+                    pubkey,
+                )
+            else:
+                log.warning(
+                    "Node %r is under \"pubkey\" but is not hex, so it is being "
+                    "read as a name. Move it to \"name\" to silence this.",
+                    pubkey,
+                )
+                name = pubkey
+            pubkey = ""
+
         return cls(
             name=name,
             password=str(raw.get("password", "")),
@@ -107,11 +137,50 @@ class SyncConfig:
     # Days of silence before a conflicting contact is removed from the
     # node. 0 disables removal entirely.
     remove_conflicts_after_days: float = 14.0
+    # Entries that couldn't be read, as (label, reason). Carried rather than
+    # raised so one bad line doesn't cost you the whole scheduled run; they
+    # are reported alongside the nodes that were checked.
+    problems: list[tuple[str, str]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict) -> "SyncConfig":
-        nodes = [NodeSpec.from_dict(n) for n in raw.get("nodes", [])]
-        tolerance = int(raw.get("tolerance_seconds", 120))
+        problems: list[tuple[str, str]] = []
+
+        if not isinstance(raw, dict):
+            raise TimeSyncError(
+                f"the file should hold an object with a \"nodes\" list, "
+                f"not {type(raw).__name__}"
+            )
+
+        def number(key: str, default, cast):
+            """A setting, or the default when it can't be read as a number."""
+            if key not in raw:
+                return default
+            try:
+                return cast(raw[key])
+            except (TypeError, ValueError):
+                reason = f"{raw[key]!r} isn't a number; using {default}"
+                log.warning("%s: %s", key, reason)
+                problems.append((key, reason))
+                return default
+
+        entries = raw.get("nodes", [])
+        if not isinstance(entries, list):
+            raise TimeSyncError(
+                f"\"nodes\" should be a list, not {type(entries).__name__}"
+            )
+
+        # One unreadable entry costs you that node, not the other nineteen.
+        nodes: list[NodeSpec] = []
+        for index, entry in enumerate(entries, start=1):
+            try:
+                nodes.append(NodeSpec.from_dict(entry))
+            except TimeSyncError as exc:
+                label = _entry_label(entry, index)
+                log.warning("%s: %s", label, exc)
+                problems.append((label, str(exc)))
+
+        tolerance = number("tolerance_seconds", 120, int)
         types = raw.get("metrics_node_types")
         node_types = (
             frozenset(str(t).upper() for t in types)
@@ -126,16 +195,17 @@ class SyncConfig:
             )
         return cls(
             tolerance_seconds=tolerance,
-            reply_timeout=float(raw.get("reply_timeout", 45.0)),
+            reply_timeout=number("reply_timeout", 45.0, float),
             nodes=nodes,
             metrics_for_known_nodes=bool(raw.get("metrics_for_known_nodes", False)),
             metrics_node_types=node_types,
-            attempts=max(1, int(raw.get("attempts", 3))),
-            retry_delay=float(raw.get("retry_delay", 5.0)),
+            attempts=max(1, number("attempts", 3, int)),
+            retry_delay=number("retry_delay", 5.0, float),
             reset_path_on_retry=bool(raw.get("reset_path_on_retry", True)),
-            remove_conflicts_after_days=float(
-                raw.get("remove_conflicts_after_days", 14.0)
+            remove_conflicts_after_days=number(
+                "remove_conflicts_after_days", 14.0, float
             ),
+            problems=problems,
         )
 
 
@@ -189,7 +259,14 @@ class NodeTimeSync:
         self._store = store
 
     async def run(self) -> list[NodeResult]:
-        results: list[NodeResult] = []
+        # Config entries that couldn't be read are reported as failures rather
+        # than dropped, so a line that never gets checked is visible in the
+        # summary and in the exit code instead of quietly doing nothing.
+        results: list[NodeResult] = [
+            NodeResult(label, "error", detail=reason)
+            for label, reason in self._cfg.problems
+        ]
+
         for spec in self._cfg.nodes:
             label = spec.name or spec.pubkey[:12]
 

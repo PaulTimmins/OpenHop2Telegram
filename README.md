@@ -665,6 +665,34 @@ Output looks like:
 ⚠️ Ridge Repeater (+900s) — running 900s ahead; firmware refuses to set a clock backwards, so this needs a power cycle at the node
 ```
 
+### One bad line doesn't cost you the run
+
+This runs on a timer, so a typo that stopped everything would mean hours of no
+checks for the nodes that were fine. It carries on instead, and says what it
+skipped:
+
+- **A node the radio has never heard of** — a name that doesn't match any
+  contact, or a key prefix nothing matches — is reported and the remaining
+  nodes are still checked. The relay's node store is consulted first, so a
+  node it has seen advertise can still be reached even when the radio's own
+  contact list has lost it.
+- **An entry that can't be read at all** (no `name` and no `pubkey`, or not an
+  object) is reported as a failure against `node #3` and the rest are loaded.
+- **A name in the `pubkey` field** — `"pubkey": "RogueThree"` — is read as a
+  name, since a key is hex by definition and that's the only other thing it
+  can be. It warns, because the file still wants fixing.
+- **A setting that isn't a number** falls back to its default and is reported,
+  rather than ending the run with a traceback.
+- **A trailing comma** before a `]` or `}` is tolerated with a warning naming
+  the line. JSON doesn't allow one and few editors flag it. Commas inside
+  strings are left alone and the result is re-parsed by the real parser, so
+  nothing that isn't JSON gets through.
+
+Anything skipped shows as `❌` in the summary and in the `--notify` message,
+and sets the exit status — so a timer still alerts, it just alerts about one
+node instead of about nothing having run. What stays fatal is a file that
+can't be understood at all: broken JSON, or `nodes` that isn't a list.
+
 ### Retries
 
 A lost packet is ordinary on LoRa, so every request that goes **unanswered** is

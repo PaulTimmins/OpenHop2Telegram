@@ -33,6 +33,7 @@ from relay.metrics import MetricsCollector, MetricsWriter  # noqa: E402
 from relay.nodes import SeenNodes, remove_superseded_contacts  # noqa: E402
 from relay.telegram import TelegramClient  # noqa: E402
 from relay.timesync import (  # noqa: E402
+    NodeResult,
     NodeTimeSync,
     SyncConfig,
     TimeSyncError,
@@ -156,6 +157,40 @@ async def acquire_node(coord: Coordinator, timeout: float) -> bool:
     )
 
 
+def strip_trailing_commas(text: str) -> str:
+    """Drop a comma that sits just before a closing bracket or brace.
+
+    JSON doesn't allow one and the editors people use to keep a node list
+    don't warn about it, so a single stray comma otherwise costs a whole
+    scheduled run. Only commas outside string literals are touched, and the
+    result is re-parsed by the real parser, so nothing is accepted that
+    isn't JSON once the comma is gone.
+    """
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == ",":
+            after = index + 1
+            while after < len(text) and text[after].isspace():
+                after += 1
+            if after < len(text) and text[after] in "]}":
+                continue  # the offending comma; leave it out
+        out.append(char)
+    return "".join(out)
+
+
 def load_sync_config(path: str) -> SyncConfig:
     file = pathlib.Path(path)
     if not file.exists():
@@ -163,14 +198,27 @@ def load_sync_config(path: str) -> SyncConfig:
             f"No node list at {file}. Copy time_sync.example.json to {file} "
             f"and list the nodes you want checked."
         )
+    text = file.read_text(encoding="utf-8")
     try:
-        raw = json.loads(file.read_text(encoding="utf-8"))
+        raw = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise SystemExit(f"{file} is not valid JSON: {exc}")
+        try:
+            raw = json.loads(strip_trailing_commas(text))
+        except json.JSONDecodeError:
+            raise SystemExit(f"{file} is not valid JSON: {exc}")
+        log.warning(
+            "%s has a trailing comma (line %d). Carrying on without it, but "
+            "JSON doesn't allow one -- please remove it.",
+            file,
+            exc.lineno,
+        )
+
     try:
         return SyncConfig.from_dict(raw)
     except TimeSyncError as exc:
         raise SystemExit(f"{file}: {exc}")
+    except Exception as exc:  # noqa: BLE001 - a bad value shouldn't be a traceback
+        raise SystemExit(f"{file} could not be read: {exc!r}")
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -179,8 +227,27 @@ async def run(args: argparse.Namespace) -> int:
 
     # An empty list is still valid when discovered nodes are being sampled.
     if not sync_cfg.nodes and not sync_cfg.metrics_for_known_nodes:
+        if sync_cfg.problems:
+            # Nothing left to check, but something was asked for: say what
+            # was unreadable rather than exit 0 as though all was well.
+            print(summarise([
+                NodeResult(label, "error", detail=reason)
+                for label, reason in sync_cfg.problems
+            ]))
+            log.error("Nothing could be checked; no entry in %s was usable.",
+                      args.config)
+            return 1
         log.info("No nodes configured; nothing to do.")
         return 0
+
+    if sync_cfg.problems:
+        log.warning(
+            "%d entr%s in %s couldn't be read; checking the other %d node(s).",
+            len(sync_cfg.problems),
+            "y" if len(sync_cfg.problems) == 1 else "ies",
+            args.config,
+            len(sync_cfg.nodes),
+        )
 
     host = args.host or cfg.timesync_host
     port = args.port or cfg.timesync_port
