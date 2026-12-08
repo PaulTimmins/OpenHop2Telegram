@@ -31,6 +31,7 @@ from relay.logging_setup import configure  # noqa: E402
 from relay.coordination import Coordinator  # noqa: E402
 from relay.metrics import MetricsCollector, MetricsWriter  # noqa: E402
 from relay.nodes import SeenNodes, remove_superseded_contacts  # noqa: E402
+from relay.provisioning import ensure_device_clock  # noqa: E402
 from relay.telegram import TelegramClient  # noqa: E402
 from relay.timesync import (  # noqa: E402
     NodeResult,
@@ -288,6 +289,17 @@ async def run(args: argparse.Namespace) -> int:
         raise
 
     try:
+        # Our own node's clock first. Every login and admin command we are
+        # about to send is stamped from it, and it is also the reference this
+        # script measures every remote clock against -- so checking everyone
+        # else's while never looking at our own was the wrong way round.
+        if cfg.set_device_clock:
+            await ensure_device_clock(
+                mesh,
+                tolerance=cfg.device_clock_tolerance,
+                dry_run=args.dry_run,
+            )
+
         # Command replies arrive as messages, so they only reach us while
         # message fetching is running.
         await mesh.start_auto_message_fetching()

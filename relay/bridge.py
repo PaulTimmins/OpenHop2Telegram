@@ -16,6 +16,7 @@ from .commands import CommandRouter, published_commands
 from .coordination import Coordinator
 from .nodes import SeenNodes, describe, type_code
 from .proptest import ProbeLog, format_probe, parse_probe
+from .provisioning import ensure_device_clock
 from .wardriving import WardriverLog, format_alert, parse_sighting
 from .telegram import TelegramClient
 
@@ -280,6 +281,14 @@ class Bridge:
         log.info("Connected to OpenHop MeshCore node")
 
         self._mesh.subscribe(EventType.DISCONNECTED, self._on_disconnected)
+
+        # Before anything that the node timestamps for us. On the fallback
+        # (non-raw) send path the node stamps channel messages from its own
+        # clock, so a wrong one is on the air immediately.
+        if cfg.set_device_clock:
+            await ensure_device_clock(
+                self._mesh, tolerance=cfg.device_clock_tolerance
+            )
 
         if cfg.set_path_hash_mode:
             await self._apply_path_hash_mode()

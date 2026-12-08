@@ -146,6 +146,10 @@ class Config:
     metrics_csv: str
     publish_commands: bool
     set_path_hash_mode: bool
+    # Provisioning: settings this project writes to the companion node
+    # itself, rather than reads from it. See relay/provisioning.py.
+    set_device_clock: bool
+    device_clock_tolerance: float
     advert_cooldown: float
     sync_config_path: str
     proptest_enabled: bool
@@ -262,6 +266,13 @@ class Config:
             publish_commands=_parse_bool(os.getenv("PUBLISH_COMMANDS", ""), True),
             set_path_hash_mode=_parse_bool(
                 os.getenv("SET_PATH_HASH_MODE", ""), True
+            ),
+            # On by default: it costs no airtime, is invisible to the mesh,
+            # and a node whose clock was never set stamps every packet it
+            # sends -- and every login -- from a bad one.
+            set_device_clock=_parse_bool(os.getenv("SET_DEVICE_CLOCK", ""), True),
+            device_clock_tolerance=float(
+                os.getenv("DEVICE_CLOCK_TOLERANCE", "5")
             ),
             advert_cooldown=float(os.getenv("ADVERT_COOLDOWN", "60")),
             sync_config_path=os.getenv(

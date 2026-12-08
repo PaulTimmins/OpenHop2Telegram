@@ -235,6 +235,40 @@ rather than `abcd`. The trace says so and re-learning fixes it:
 That forgets the stored route (`reset_path`), re-discovers it, and traces the
 new one — all in the one command. `rediscover` and `relearn` work too.
 
+## Device provisioning
+
+Almost everything here *reads* from the companion node. Two things are written
+to it, both on every connect, both idempotent.
+
+The first is the node's own **clock**. A companion that no client app has ever
+been paired with can come up with its clock unset, and nothing in this project
+used to notice — it would happily run against a node sitting at epoch 0. That
+matters because the node stamps packets from its own clock, not from yours:
+channel messages sent on the fallback (non-raw) path, logins, and the admin
+CLI commands `sync_node_time.py` depends on. `scripts/sync_node_time.py` does
+it too, which closes an odd gap — it polices every remote clock in the mesh
+and never once looked at the clock it measures them all against.
+
+```ini
+SET_DEVICE_CLOCK=true        # read the node's clock, reset it if it has drifted
+DEVICE_CLOCK_TOLERANCE=5     # seconds of disagreement tolerated
+```
+
+It costs no airtime and is invisible to the rest of the mesh. Unlike a remote
+node, the companion accepts a clock that moves backwards, so this corrects in
+both directions. The value is read back afterwards: a node that accepts the
+command and ignores it is reported rather than treated as provisioned. Under
+`--dry-run` the drift is reported and nothing is changed.
+
+The read-only tools — `list_nodes.py`, `watch_events.py` — deliberately don't
+provision anything. A diagnostic shouldn't change what you're diagnosing.
+
+Name, coordinates and radio parameters are **not** set. Those are visible to
+every node that hears an advert, and silently overwriting one you set by hand
+would be worse than leaving it alone.
+
+The second is the path hash width, below.
+
 ## Path hash width
 
 `PATH_HASH_BYTES` (default `2`) is your mesh's path hash width, and it is
