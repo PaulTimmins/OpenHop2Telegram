@@ -40,6 +40,18 @@
     "  node with no name conflict is never touched. 0 disables removal."
   ],
   "remove_conflicts_after_days": 14,
+  "_unreachable": [
+    "unknown_after_days: how long a node the radio cannot reach is treated as",
+    "  'hasn't advertised yet' (reported, but not a failure) before it counts",
+    "  as a failure. A radio that lost its contacts -- reflashed, or a dead",
+    "  card -- knows nothing until each node floods its next advert, which can",
+    "  take hours, and failing the run throughout that is just noise. A node",
+    "  with no advert evidence at all never escalates, since that is also what",
+    "  a node store lost with the contacts looks like. 0 disables escalation.",
+    "An entry that cannot be read at all (no name, no pubkey, not an object)",
+    "is always a failure, and never stops the other nodes being checked."
+  ],
+  "unknown_after_days": 7,
   "_discovery": [
     "metrics_for_known_nodes: also sample every node the relay has discovered",
     "  (from seen_nodes.json), without listing it here. Telemetry needs no",

@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 from meshcore import EventType
 
+from .nodes import ago
 from .retrying import until_answered
 
 log = logging.getLogger("relay.timesync")
@@ -51,16 +52,28 @@ class TimeSyncError(Exception):
     """A node could not be queried or corrected."""
 
 
+class NodeUnknown(TimeSyncError):
+    """The radio can't reach this node yet -- it isn't in its contacts.
+
+    Distinct from the other failures because it is usually a wait rather
+    than a fault. A radio that lost its contact list, to a reflash or a
+    dead card, knows nothing until each node's next flood advert arrives,
+    which can take hours.
+    """
+
+
 @dataclass
 class NodeResult:
     name: str
-    status: str  # ok | corrected | behind | ahead | error | skipped
+    # ok | corrected | behind | ahead | error | skipped | unknown
+    status: str
     drift: Optional[int] = None
     detail: str = ""
 
     @property
     def ok(self) -> bool:
-        return self.status in ("ok", "corrected", "skipped")
+        # "unknown" doesn't fail the run: see NodeUnknown.
+        return self.status in ("ok", "corrected", "skipped", "unknown")
 
 
 def _entry_label(entry: Any, index: int) -> str:
@@ -137,6 +150,9 @@ class SyncConfig:
     # Days of silence before a conflicting contact is removed from the
     # node. 0 disables removal entirely.
     remove_conflicts_after_days: float = 14.0
+    # How long a node the radio can't reach is treated as "hasn't adverted
+    # yet" rather than a failure. 0 means never escalate.
+    unknown_after_days: float = 7.0
     # Entries that couldn't be read, as (label, reason). Carried rather than
     # raised so one bad line doesn't cost you the whole scheduled run; they
     # are reported alongside the nodes that were checked.
@@ -205,6 +221,7 @@ class SyncConfig:
             remove_conflicts_after_days=number(
                 "remove_conflicts_after_days", 14.0, float
             ),
+            unknown_after_days=number("unknown_after_days", 7.0, float),
             problems=problems,
         )
 
@@ -273,6 +290,10 @@ class NodeTimeSync:
             # Without a contact there's nothing to query at all.
             try:
                 contact = await self._resolve(spec)
+            except NodeUnknown as exc:
+                log.warning("%s: %s", label, exc)
+                results.append(self._not_heard_yet(spec, label))
+                continue
             except TimeSyncError as exc:
                 log.warning("%s: %s", label, exc)
                 results.append(NodeResult(label, "error", detail=str(exc)))
@@ -333,6 +354,40 @@ class NodeTimeSync:
                 log.warning("%s: discovered-node metrics failed: %s", label, exc)
                 extra.append(NodeResult(label, "error", detail=repr(exc)))
         return extra
+
+    def _not_heard_yet(self, spec: NodeSpec, label: str) -> NodeResult:
+        """Grade a node the radio can't reach: still waiting, or really gone.
+
+        A radio that lost its contact list knows nothing until each node's
+        next flood advert arrives, so for a while every node looks missing.
+        Failing the run for that would mean a red timer every few hours
+        through a recovery that is going fine on its own. Once the store
+        shows a node hasn't advertised in a long time it stops being a wait,
+        and goes back to being a failure worth waking up for.
+        """
+        last = self._last_heard(spec)
+        if not last:
+            # No advert evidence at all. That is also what a store wiped
+            # alongside the contacts looks like, so there is nothing here
+            # to call overdue on.
+            return NodeResult(
+                label, "unknown", detail="not in the radio's contacts; never heard"
+            )
+
+        detail = f"not in the radio's contacts; last heard {ago(last)} ago"
+        cutoff = self._cfg.unknown_after_days * 86400
+        if cutoff > 0 and (time.time() - last) > cutoff:
+            return NodeResult(label, "error", detail=detail)
+        return NodeResult(label, "unknown", detail=detail)
+
+    def _last_heard(self, spec: NodeSpec) -> Optional[float]:
+        """When the relay last saw this node advertise, if it ever did."""
+        if self._store is None:
+            return None
+        found = self._store.find(spec.pubkey or spec.name)
+        if not found:
+            return None
+        return self._store.recency(found[1]) or None
 
     def _contact_for(self, pubkey: str) -> Any:
         contacts = getattr(self._mesh, "contacts", None)
@@ -444,7 +499,7 @@ class NodeTimeSync:
                 # A whole key needs no contact entry; the library takes it as-is.
                 return spec.pubkey
 
-            raise TimeSyncError(
+            raise NodeUnknown(
                 f"key prefix {spec.pubkey!r} matches no contact on the node "
                 f"({self._contact_count()} known). A prefix only works for a "
                 f"node the radio already knows — give the full 64-character key, "
@@ -477,13 +532,13 @@ class NodeTimeSync:
                     # though this node has no contact entry for it.
                     log.debug("%s: using full key from the node store", spec.name)
                     return pubkey
-                raise TimeSyncError(
+                raise NodeUnknown(
                     f"{spec.name!r} is in the node store ({pubkey[:12]}) but not "
                     f"among this node's {self._contact_count()} contact(s)"
                     f"{self._endpoint_hint()}"
                 )
 
-        raise TimeSyncError(
+        raise NodeUnknown(
             f"no contact named {spec.name!r} among this node's "
             f"{self._contact_count()} contact(s). Names must match the advertised "
             f"name exactly — run scripts/list_nodes.py to see what's known"
@@ -709,6 +764,7 @@ def summarise(results: list[NodeResult]) -> str:
         "ahead": "⚠️",
         "error": "❌",
         "skipped": "⏭",
+        "unknown": "❔",
     }
     lines = []
     for r in results:

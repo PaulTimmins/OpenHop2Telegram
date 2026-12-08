@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .nodes import ago
+
 log = logging.getLogger("relay.commands")
 
 try:  # pragma: no cover - trivial import guard
@@ -196,18 +198,6 @@ def path_hashes(contact: dict, default_bytes: int = 2) -> tuple[list[str], int]:
         for i in range(0, min(len(raw), width * length), width)
     ]
     return [h for h in hops if len(h) == width], hash_bytes
-
-
-def ago(epoch: Optional[float]) -> str:
-    if not epoch:
-        return "never"
-    delta = int(time.time() - float(epoch))
-    if delta < 0:
-        return "just now"
-    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
-        if delta >= size:
-            return f"{delta // size}{unit}"
-    return f"{delta}s"
 
 
 def read_battery_series(

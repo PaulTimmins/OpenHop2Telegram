@@ -51,6 +51,19 @@ TYPE_EMOJI = {
 }
 
 
+def ago(epoch: Optional[float]) -> str:
+    """How long ago an epoch was, in the coarsest unit that still says it."""
+    if not epoch:
+        return "never"
+    delta = int(time.time() - float(epoch))
+    if delta < 0:
+        return "just now"
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if delta >= size:
+            return f"{delta // size}{unit}"
+    return f"{delta}s"
+
+
 def type_code(contact: dict) -> str:
     """Short code ("REP", "CLI", ...) for a contact record."""
     return TYPE_CODES.get(contact.get("type"), "NONE")

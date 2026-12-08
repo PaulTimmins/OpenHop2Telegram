@@ -671,11 +671,9 @@ This runs on a timer, so a typo that stopped everything would mean hours of no
 checks for the nodes that were fine. It carries on instead, and says what it
 skipped:
 
-- **A node the radio has never heard of** — a name that doesn't match any
-  contact, or a key prefix nothing matches — is reported and the remaining
-  nodes are still checked. The relay's node store is consulted first, so a
-  node it has seen advertise can still be reached even when the radio's own
-  contact list has lost it.
+- **A node the radio can't reach** — a name that matches no contact, or a key
+  prefix nothing matches — is reported as `❔` and the remaining nodes are
+  still checked. See below: this one doesn't fail the run.
 - **An entry that can't be read at all** (no `name` and no `pubkey`, or not an
   object) is reported as a failure against `node #3` and the rest are loaded.
 - **A name in the `pubkey` field** — `"pubkey": "RogueThree"` — is read as a
@@ -688,10 +686,39 @@ skipped:
   strings are left alone and the result is re-parsed by the real parser, so
   nothing that isn't JSON gets through.
 
-Anything skipped shows as `❌` in the summary and in the `--notify` message,
-and sets the exit status — so a timer still alerts, it just alerts about one
-node instead of about nothing having run. What stays fatal is a file that
-can't be understood at all: broken JSON, or `nodes` that isn't a list.
+Anything skipped shows in the summary and in the `--notify` message — so a
+timer still alerts, it just alerts about one node instead of about nothing
+having run. What stays fatal is a file that can't be understood at all:
+broken JSON, or `nodes` that isn't a list.
+
+### When the radio has lost its contacts
+
+A radio that was reflashed, or whose storage failed, comes back knowing
+nothing. It relearns each node only as that node's next **flood advert**
+arrives, which can take hours — and in the meantime every configured node
+looks missing. That's a wait, not a fault, so it doesn't fail the run:
+
+```
+❔ Hilltop Repeater — not in the radio's contacts; last heard 2d ago
+❔ Valley Room Server — not in the radio's contacts; never heard
+```
+
+Each run picks up whatever has come back since the last one, so the list
+heals itself as the adverts land.
+
+Two things keep this from becoming a permanent blind spot:
+
+- **The relay's own node store rescues most of it.** `seen_nodes.json` holds
+  full public keys, and a full key needs no contact entry — the script
+  addresses the node directly. If that file survived, a wiped radio is mostly
+  a non-event.
+- **A node that really is gone still fails.** Once the store shows it hasn't
+  advertised for longer than `unknown_after_days` (default 7), `❔` becomes
+  `❌` and the exit status goes with it. Set it to `0` to never escalate.
+
+A node with *no* advert evidence at all stays `❔` rather than escalating —
+that's also what a node store lost alongside the contacts looks like, so
+there's nothing to call overdue.
 
 ### Retries
 
