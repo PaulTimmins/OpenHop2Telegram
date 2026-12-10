@@ -3,11 +3,15 @@ Description=Periodically check MeshCore node clocks
 Documentation=https://github.com/PaulTimmins/OpenHop2Telegram
 
 [Timer]
-# Every 6 hours. Clocks drift slowly, and each check costs airtime on a shared
-# channel (a login plus a command per node), so don't run this aggressively.
-OnCalendar=*-*-* 00,06,12,18:00:00
+# Hourly, on the hour. Each run costs airtime on a shared channel -- a login
+# plus a clock command per node, and two more requests per node when metrics
+# are on -- so this is the floor, not a starting point. If it's too chatty,
+# add --no-metrics to the service (that's two thirds of the requests) before
+# reaching for a longer interval.
+OnCalendar=*-*-* *:00:00
 
-# Spread the run out a bit so it never lines up exactly with other timers.
+# Spread the run out so it never lines up exactly with other timers, and so
+# several relays on one mesh don't all transmit on the hour together.
 RandomizedDelaySec=10m
 
 # If the machine was off when a run was due, do it shortly after boot.

@@ -857,7 +857,10 @@ The header is written once per file. If you upgrade to a version with new
 columns, start a new file rather than appending to the old one.
 
 > Airtime cost: metrics add two requests per node per run, on top of the clock
-> check. That's the main reason the timer defaults to every 6 hours.
+> check — two thirds of the traffic a run generates. The timer fires hourly, so
+> if it's too chatty on your channel, add `--no-metrics` to the service before
+> lengthening the interval: you keep the clock checks and drop most of the
+> airtime.
 
 ### Running it alongside the relay
 
@@ -904,9 +907,9 @@ bundled systemd units share `WorkingDirectory`, so they agree by default.
 
 ### Running it on a schedule
 
-`openhop-timesync.service` and `openhop-timesync.timer` are included (every 6
-hours by default — each check costs airtime on a shared channel, so don't run it
-aggressively):
+`openhop-timesync.service` and `openhop-timesync.timer` are included (hourly by
+default, jittered up to 10 minutes so several relays on one mesh don't all
+transmit on the hour together):
 
 ```bash
 sudo cp /opt/openhop-telegram-relay/openhop-timesync.{service,timer} /etc/systemd/system/
