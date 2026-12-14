@@ -281,6 +281,9 @@ Answered in the configured chat:
 | `/traceroute <node>` | The route there, hop by hop with per-hop SNR. `/trace` also works. |
 | `/advert [local]` | Transmit an advert — flooded by default, `local` for zero-hop. |
 | `/proptest [hours]` | Probe delivery from each relay over time. `/prop` also works. |
+| `/newchannel <#name>` | Add a hashtag channel and give it a Telegram topic of its own. |
+| `/leavechat [delete]` | Typed *in* a topic: stop bridging that channel. |
+| `/channels` | Which channels are bridged to which topics. |
 | `/help` | The list above. |
 
 `/battery` sends a plotted PNG when `matplotlib` is installed, and a unicode
@@ -331,6 +334,80 @@ rather than `abcd`. The trace says so and re-learning fixes it:
 
 That forgets the stored route (`reset_path`), re-discovers it, and traces the
 new one — all in the one command. `rediscover` and `relearn` work too.
+
+## Several channels, one chat
+
+A mesh channel can have a Telegram **topic** of its own. Messages heard on
+that channel land in its topic; anything typed in the topic goes out on that
+channel and nowhere else.
+
+Three kinds of traffic stay out of it:
+
+- **The configured channel** (`MESH_CHANNEL_NAME`) keeps posting to the
+  chat's General topic, exactly as before. Nothing about an existing install
+  changes when topics are switched on.
+- **Wardriving and propagation testing** are machine channels. They already
+  have handlers that summarise rather than relay, and they never get a topic.
+- **Unbridged topics.** A topic you made yourself is left alone — the relay
+  won't read from it or post to it.
+
+### One-time setup
+
+Topics are a supergroup feature and a bot can't turn them on for you:
+
+1. In the group: **Settings → Topics**, switch it on.
+2. In the bot's admin rights, give it **Manage topics**.
+
+`/newchannel` says so plainly if either is missing, and adds nothing to the
+node until both are in place — a channel on the radio with no topic is
+invisible, so it isn't worth creating.
+
+### Adding one
+
+```
+/newchannel #hikers
+```
+
+That finds or creates `#hikers` on the node, makes a topic with the same
+name, and writes the pair into `TOPICS_FILE`. A hashtag channel's key is the
+SHA-256 of its name including the `#`, so anyone who adds the same name is on
+the same channel with no secret to exchange. That also means the name is not
+cosmetic: `#hikers` and `#Hikers` are two different channels, and the relay
+never changes the case you typed.
+
+It is **not private**. Anyone in range who adds the same name hears
+everything on it.
+
+### Leaving one
+
+```
+/leavechat
+```
+
+Typed in the topic you want to leave. The channel is cleared from the node,
+the pair is forgotten, and the topic is renamed `#hikers (left)` and closed —
+so the history stays readable and nothing new arrives. `/leavechat delete`
+removes the topic and everything in it instead, which Telegram cannot undo.
+
+The map is dropped before anything else happens, so even if clearing the node
+slot or closing the topic fails, no more traffic crosses in either direction.
+That is the part that was actually asked for; the rest is tidying, and the
+reply says which bits worked.
+
+### What the slot numbers are for
+
+A channel lives in a numbered slot on the radio, and slots move — a node
+reflashed, or a channel added by hand, shuffles them. Only the name and the
+topic are written down; the slot is looked up by name at every startup and
+quietly corrected when it has moved. A stale number would otherwise mean
+relaying a stranger's channel into your topic.
+
+If a bridged channel has gone from the node entirely, the relay says so in
+the log and leaves its topic quiet rather than guessing at a replacement.
+
+Each channel also has its own encryption key, read on first use. Sending to a
+channel with the wrong key doesn't fail loudly — the packet goes out and
+nobody can read it — so the keys are never shared between channels.
 
 ## Device provisioning
 

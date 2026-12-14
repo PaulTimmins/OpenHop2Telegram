@@ -117,11 +117,16 @@ class TelegramClient:
             log.warning("Could not register commands (%s); typing them still works", exc)
             return False
 
-    async def send_message(self, text: str) -> Optional[int]:
+    async def send_message(self, text: str,
+                           *, thread_id: Optional[int] = None) -> Optional[int]:
         """Send text, splitting it across messages if it exceeds the limit.
 
         Returns the id of the first message, which is the one a reaction would
         land on, or None if nothing was sent.
+
+        `thread_id` picks a forum topic. Leaving it out posts to the chat
+        itself, which in a forum is the General topic -- so every existing
+        caller keeps landing exactly where it always did.
         """
         parts = split_message(text)
         if len(parts) > 1:
@@ -132,11 +137,10 @@ class TelegramClient:
             try:
                 sent = await self._call(
                     "sendMessage",
-                    json={
-                        "chat_id": self._chat_id,
+                    json=self._addressed({
                         "text": part,
                         "disable_web_page_preview": True,
-                    },
+                    }, thread_id),
                 )
                 if first_id is None and isinstance(sent, dict):
                     first_id = sent.get("message_id")
@@ -190,7 +194,8 @@ class TelegramClient:
             log.warning("Failed to send location pin: %s", exc)
 
     async def send_photo(
-        self, image: bytes, *, caption: str = "", filename: str = "chart.png"
+        self, image: bytes, *, caption: str = "", filename: str = "chart.png",
+        thread_id: Optional[int] = None
     ) -> None:
         """Upload an image, following it with any caption too long to attach.
 
@@ -205,7 +210,7 @@ class TelegramClient:
         try:
             resp = await self._client.post(
                 f"{self._base}/sendPhoto",
-                data={"chat_id": self._chat_id, "caption": attached},
+                data=self._addressed({"caption": attached}, thread_id),
                 files={"photo": (filename, image, "image/png")},
             )
             try:
@@ -216,11 +221,90 @@ class TelegramClient:
                 raise TelegramError("sendPhoto", resp.status_code, data)
         except Exception as exc:  # noqa: BLE001
             log.warning("Photo upload failed (%s); sending text instead", exc)
-            await self.send_message(caption)
+            await self.send_message(caption, thread_id=thread_id)
             return
 
         if overflow:
-            await self.send_message(overflow)
+            await self.send_message(overflow, thread_id=thread_id)
+
+    def _addressed(self, body: dict, thread_id: Optional[int]) -> dict:
+        """Add the chat, and the topic when there is one.
+
+        A `message_thread_id` of None and one left out are not the same to
+        Telegram: the first is rejected, the second means the chat itself.
+        """
+        addressed = {"chat_id": self._chat_id, **body}
+        if thread_id is not None:
+            addressed["message_thread_id"] = thread_id
+        return addressed
+
+    # --- forum topics -----------------------------------------------------
+    #
+    # Topics exist only in a supergroup with the forum setting switched on,
+    # and only a bot with can_manage_topics may touch them. Both are things
+    # the chat's owner does in Telegram, not something a bot can arrange for
+    # itself, so these report what went wrong rather than trying to recover.
+
+    async def is_forum(self) -> bool:
+        """Does this chat have topics turned on?"""
+        try:
+            chat = await self._call("getChat", json={"chat_id": self._chat_id})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not read the chat (%s); assuming no topics", exc)
+            return False
+        return bool(isinstance(chat, dict) and chat.get("is_forum"))
+
+    async def create_forum_topic(self, name: str) -> Optional[int]:
+        """Make a topic and return its id, or None with the reason logged."""
+        try:
+            topic = await self._call(
+                "createForumTopic",
+                json={"chat_id": self._chat_id, "name": name[:128]},
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not create the topic %r: %s", name, exc)
+            return None
+        thread_id = topic.get("message_thread_id") if isinstance(topic, dict) else None
+        if thread_id is None:
+            log.warning("Telegram created %r but reported no topic id", name)
+            return None
+        return int(thread_id)
+
+    async def edit_forum_topic(self, thread_id: int, name: str) -> bool:
+        try:
+            await self._call(
+                "editForumTopic",
+                json={"chat_id": self._chat_id, "message_thread_id": thread_id,
+                      "name": name[:128]},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not rename topic %d: %s", thread_id, exc)
+            return False
+
+    async def close_forum_topic(self, thread_id: int) -> bool:
+        """Close a topic: nothing new can be posted, everything stays readable."""
+        try:
+            await self._call(
+                "closeForumTopic",
+                json={"chat_id": self._chat_id, "message_thread_id": thread_id},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not close topic %d: %s", thread_id, exc)
+            return False
+
+    async def delete_forum_topic(self, thread_id: int) -> bool:
+        """Delete a topic *and every message in it*. Telegram cannot undo this."""
+        try:
+            await self._call(
+                "deleteForumTopic",
+                json={"chat_id": self._chat_id, "message_thread_id": thread_id},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not delete topic %d: %s", thread_id, exc)
+            return False
 
     async def poll_updates(
         self, *, reactions: bool = False

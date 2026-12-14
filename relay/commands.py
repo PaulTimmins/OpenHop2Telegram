@@ -69,6 +69,11 @@ COMMANDS: tuple[Command, ...] = (
             "[hours]"),
     Command("clocks", "_clocks", "last clock check, and how often it reports",
             "[on|quiet|off]"),
+    Command("newchannel", "_newchannel", "bridge a hashtag channel to its own topic",
+            "<#name>"),
+    Command("leavechat", "_leavechat", "in a topic: stop bridging its channel",
+            "[delete]"),
+    Command("channels", "_channels", "which channels are bridged to topics"),
     Command("help", "_help", "list commands"),
     # Aliases and /start answer, but aren't published: Telegram shows /start
     # for every bot already, and duplicate entries just clutter autocomplete.
@@ -314,9 +319,16 @@ class CommandRouter:
         send_lock: Any = None,
         request_timeout: float = 30.0,
         sync_status: Any = None,
+        bridge: Any = None,
     ):
         self._store = store
         self._tg = telegram
+        # The bridge owns the node, the chat and the channel map together, so
+        # the channel commands ask it rather than doing any of it here.
+        self._bridge = bridge
+        # The topic the command being handled arrived in, so replies land in
+        # the same conversation rather than all piling into General.
+        self._thread: Optional[int] = None
         self._mesh = mesh_getter
         self._metrics_path = metrics_path
         self._path_hash_bytes = path_hash_bytes
@@ -336,10 +348,15 @@ class CommandRouter:
         self._last_advert = 0.0
         self._timeout = request_timeout
 
-    async def handle(self, text: str) -> bool:
-        """Run `text` if it is a command. Returns True when it was one."""
+    async def handle(self, text: str, *, thread_id: Optional[int] = None) -> bool:
+        """Run `text` if it is a command. Returns True when it was one.
+
+        `thread_id` is the forum topic it was typed in, which both picks where
+        the answer goes and tells /leavechat which channel is meant.
+        """
         if not text.startswith("/"):
             return False
+        self._thread = thread_id
 
         word, _, rest = text[1:].partition(" ")
         # Telegram appends @botname when several bots share a group.
@@ -365,12 +382,68 @@ class CommandRouter:
     async def _say(self, text: str) -> None:
         if self._tg is not None:
             # The client splits anything over the limit, so nothing is cut.
-            await self._tg.send_message(text)
+            await self._tg.send_message(text, thread_id=self._thread)
 
     # --- /help ------------------------------------------------------------
 
     async def _help(self, args: str) -> None:
         await self._say(HELP)
+
+    # --- bridged channels -------------------------------------------------
+
+    async def _newchannel(self, args: str) -> None:
+        """Bridge a hashtag channel to a Telegram topic of its own."""
+        if self._bridge is None:
+            await self._say("\u26a0\ufe0f Channel commands aren't available here.")
+            return
+        if not args.strip():
+            await self._say(
+                "Usage: /newchannel <#name>\n\n"
+                "Adds the channel to this node and gives it its own topic. "
+                "A hashtag channel's key comes from its name, so anyone who "
+                "adds the same name is on the same channel \u2014 no secret "
+                "to exchange, and nothing private about it."
+            )
+            return
+        await self._say(await self._bridge.add_channel(args.strip()))
+
+    async def _leavechat(self, args: str) -> None:
+        """Stop bridging the channel belonging to the topic this was typed in."""
+        if self._bridge is None:
+            await self._say("\u26a0\ufe0f Channel commands aren't available here.")
+            return
+
+        wants_delete = args.strip().lower() in ("delete", "del", "remove")
+        if wants_delete and args.strip().lower() != "delete":
+            await self._say("Say /leavechat delete in full, so it can't be a slip.")
+            return
+
+        reply = await self._bridge.leave_channel(self._thread, delete=wants_delete)
+        if wants_delete:
+            # The topic is on its way out, so this answer has to go to the
+            # main chat or it would vanish with the room it was sent to.
+            self._thread = None
+        await self._say(reply)
+
+    async def _channels(self, args: str) -> None:
+        """List the channels bridged to topics."""
+        if self._bridge is None:
+            await self._say("\u26a0\ufe0f Channel commands aren't available here.")
+            return
+        entries = self._bridge.bridged_channels()
+        if not entries:
+            await self._say(
+                "No channels are bridged to topics yet. /newchannel <#name> "
+                "adds one."
+            )
+            return
+        lines = ["Bridged channels:"]
+        for entry in entries:
+            here = " \u2190 you are here" if entry.topic_id == self._thread else ""
+            lines.append(f"  {entry.name} \u2014 mesh slot {entry.channel_idx}{here}")
+        lines.append("")
+        lines.append("The main channel posts to General and isn't listed.")
+        await self._say("\n".join(lines))
 
     # --- /clocks ----------------------------------------------------------
 

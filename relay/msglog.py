@@ -38,6 +38,10 @@ class Relayed:
     text: str                # exactly as it arrived, name prefix and all
     author: Optional[str] = None
     recorded: float = field(default_factory=time.time)
+    # Which mesh channel it came in on, so a reaction goes back to the same
+    # one. None means an entry written before channels had topics, which can
+    # only have been the configured channel.
+    channel_idx: Optional[int] = None
 
     @property
     def identifiers(self) -> frozenset[str]:
@@ -59,6 +63,7 @@ class Relayed:
             "text": self.text,
             "author": self.author,
             "at": round(self.recorded, 3),
+            "ch": self.channel_idx,
         }
 
     @classmethod
@@ -73,6 +78,7 @@ class Relayed:
                 # ancient: age-trimming it on load would quietly discard a
                 # file written by an older or hand-edited build.
                 recorded=float(raw["at"]) if "at" in raw else time.time(),
+                channel_idx=(int(raw["ch"]) if raw.get("ch") is not None else None),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -137,6 +143,7 @@ class MessageLog:
     def record(
         self, *, tg_message_id: int, timestamp: int, text: str,
         author: Optional[str] = None, now: Optional[float] = None,
+        channel_idx: Optional[int] = None,
     ) -> Relayed:
         entry = Relayed(
             tg_message_id=tg_message_id,
@@ -144,6 +151,7 @@ class MessageLog:
             text=text,
             author=author,
             recorded=time.time() if now is None else now,
+            channel_idx=channel_idx,
         )
         self._entries.append(entry)
         self._trim(now=entry.recorded)

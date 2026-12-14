@@ -233,6 +233,7 @@ class Config:
     notify_new_nodes: bool
     notify_node_types: frozenset[str]
     seen_nodes_file: str
+    topics_file: str
     announce_seed_summary: bool
     node_poll_interval: float
     wardriving_enabled: bool
@@ -346,6 +347,7 @@ class Config:
             notify_new_nodes=_parse_bool(os.getenv("NOTIFY_NEW_NODES", ""), True),
             notify_node_types=_parse_node_types(os.getenv("NOTIFY_NODE_TYPES", "all")),
             seen_nodes_file=os.getenv("SEEN_NODES_FILE", "seen_nodes.json").strip(),
+            topics_file=os.getenv("TOPICS_FILE", "channels.json").strip(),
             announce_seed_summary=_parse_bool(
                 os.getenv("ANNOUNCE_SEED_SUMMARY", ""), True
             ),

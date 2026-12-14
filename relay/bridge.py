@@ -14,6 +14,7 @@ from . import grouptext
 from . import mcoimg
 from . import reactions
 from .config import NODE_TYPES, Config, persist_setting
+from .topics import ChannelNameError, TopicMap, canonical_name
 from .commands import CommandRouter, published_commands
 from .coordination import Coordinator
 from .msglog import MessageLog
@@ -137,6 +138,11 @@ class Bridge:
         self._poll_task: Optional[asyncio.Task] = None
         self._wardriving_idx: Optional[int] = None
         self._proptest_idx: Optional[int] = None
+        # Hashtag channels bridged to their own Telegram topics. The main
+        # configured channel is not in here: it keeps its place in General.
+        self._topics = TopicMap(config.topics_file)
+        # Whether the chat can hold topics at all, settled once per session.
+        self._forum: Optional[bool] = None
         self._probes = ProbeLog(config.proptest_log)
         self._probe_seq = 0
         # Kept on the bridge, not the task, so the schedule and the
@@ -156,6 +162,10 @@ class Bridge:
         # upgraded, reconfigured or swapped under a long-running relay.
         self._raw_send = False
         self._channel_secret: Optional[bytes] = None
+        # Per-channel keys for the bridged topics, read on first use. None
+        # is a remembered answer too: it stops a keyless channel re-asking
+        # the node on every message.
+        self._secrets: dict[int, Optional[bytes]] = {}
         self._scope_key: Optional[bytes] = None
         # On-air lines this relay injected, kept briefly so its own traffic
         # coming back through the node isn't posted to the chat as though
@@ -202,6 +212,7 @@ class Bridge:
                 advert_cooldown=config.advert_cooldown,
                 send_lock=self._send_lock,
                 sync_status=SyncStatus(config.sync_status_path),
+                bridge=self,
             )
             if config.commands_enabled
             else None
@@ -356,13 +367,19 @@ class Bridge:
         if cfg.proptest_enabled:
             await self._setup_proptest()
 
+        # Channels bridged to their own topics, whose slots may have moved
+        # since the last run.
+        await self._restore_bridged_channels()
+
         # Subscribe before auto-fetch starts, or messages drained in between
         # arrive with no handler attached and are lost. One subscription serves
-        # both the relayed channel and wardriving; the handler routes by index.
+        # the relayed channel, the bridged topics and wardriving; the handler
+        # routes by index.
         if (
             cfg.relay_mesh_to_tg
             or self._wardriving_idx is not None
             or self._proptest_idx is not None
+            or len(self._topics)
         ):
             self._mesh.subscribe(EventType.CHANNEL_MSG_RECV, self._on_mesh_message)
 
@@ -503,6 +520,9 @@ class Bridge:
         self._raw_send = False
         self._channel_secret = None
         self._scope_key = None
+        # A node can be swapped, reflashed or reconfigured between sessions,
+        # so cached keys from the last one are not to be trusted.
+        self._secrets.clear()
 
         if cfg.mesh_sender_mode != "telegram" or not cfg.relay_tg_to_mesh:
             return
@@ -582,17 +602,26 @@ class Bridge:
             log.debug("Raw packet probe got error code %s", code)
         return False
 
-    async def _fetch_channel_secret(self) -> Optional[bytes]:
-        """Read the relayed channel's key, which we need to encrypt to it."""
+    async def _fetch_channel_secret(
+        self, channel_idx: Optional[int] = None
+    ) -> Optional[bytes]:
+        """Read a channel's key, which we need to encrypt to it.
+
+        Every bridged channel has a key of its own. Using the wrong one does
+        not fail loudly -- the packet goes out and nobody on that channel can
+        read it -- so each index is fetched and cached separately rather than
+        sharing the main channel's.
+        """
         assert self._mesh is not None
+        index = self._channel_idx if channel_idx is None else channel_idx
         try:
-            result = await self._mesh.commands.get_channel(self._channel_idx)
+            result = await self._mesh.commands.get_channel(index)
         except Exception as exc:  # noqa: BLE001
-            log.debug("Could not read channel %d: %s", self._channel_idx, exc)
+            log.debug("Could not read channel %d: %s", index, exc)
             return None
         if getattr(result, "type", None) == EventType.ERROR:
             log.debug("Node refused to describe channel %d: %s",
-                      self._channel_idx, result.payload)
+                      index, result.payload)
             return None
 
         secret = (result.payload or {}).get("channel_secret")
@@ -602,8 +631,22 @@ class Bridge:
         # An empty slot reports an all-zero key; encrypting to that would
         # produce a packet nobody can read.
         if secret == b"\x00" * len(secret):
-            log.debug("Channel %d reports an empty key", self._channel_idx)
+            log.debug("Channel %d reports an empty key", index)
             return None
+        return secret
+
+    async def _secret_for(self, channel_idx: int) -> Optional[bytes]:
+        """The key for a channel, read once per session and remembered."""
+        if channel_idx == self._channel_idx:
+            return self._channel_secret
+        if channel_idx in self._secrets:
+            return self._secrets[channel_idx]
+        secret = await self._fetch_channel_secret(channel_idx)
+        self._secrets[channel_idx] = secret
+        if secret is None:
+            log.warning(
+                "No key for channel %d, so messages to it will carry the "
+                "node's own name instead of the sender's", channel_idx)
         return secret
 
     async def _fetch_default_scope(self) -> Optional[bytes]:
@@ -632,7 +675,8 @@ class Bridge:
             return None
         return key
 
-    async def _send_named(self, sender: str, text: str) -> Optional[str]:
+    async def _send_named(self, sender: str, text: str,
+                          *, channel_idx: Optional[int] = None) -> Optional[str]:
         """Transmit one channel message under `sender`.
 
         Returns None when it went out, or a reason when it didn't. A node
@@ -640,12 +684,14 @@ class Bridge:
         later messages take the ordinary path instead of failing again.
         """
         assert self._mesh is not None
-        if self._channel_secret is None:
+        index = self._channel_idx if channel_idx is None else channel_idx
+        secret = await self._secret_for(index)
+        if secret is None:
             return "no channel key"
 
         try:
             packet = grouptext.build(
-                self._channel_secret,
+                secret,
                 sender,
                 text,
                 timestamp=int(time.time()),
@@ -922,8 +968,15 @@ class Bridge:
             self._on_probe(payload, text)
             return
 
-        if idx != self._channel_idx or not self._cfg.relay_mesh_to_tg:
+        if not self._cfg.relay_mesh_to_tg:
             return
+
+        # A bridged hashtag channel posts to its own topic; the configured
+        # channel keeps posting to the chat itself, which is General.
+        bridged = self._topics.by_channel(idx)
+        if bridged is None and idx != self._channel_idx:
+            return
+        thread_id = bridged.topic_id if bridged is not None else None
 
         if self._is_own_echo(text):
             log.debug("Ignoring our own transmission coming back: %r", text[:60])
@@ -934,16 +987,20 @@ class Bridge:
         if self._cfg.reactions_enabled and await self._apply_mesh_reaction(text):
             return
 
-        if self._cfg.render_pixel_art and await self._relay_pixel_art(text, sender):
+        if self._cfg.render_pixel_art and await self._relay_pixel_art(
+                text, sender, thread_id=thread_id):
             return
 
-        log.info("mesh -> tg: %s%s", f"{sender}: " if sender else "", text)
+        log.info("mesh -> tg%s: %s%s",
+                 f" [{bridged.name}]" if bridged else "",
+                 f"{sender}: " if sender else "", text)
         assert self._tg is not None
         message_id = await self._tg.send_message(
-            f"\U0001F4E1 {sender}: {text}" if sender else f"\U0001F4E1 {text}"
+            f"\U0001F4E1 {sender}: {text}" if sender else f"\U0001F4E1 {text}",
+            thread_id=thread_id,
         )
         if message_id is not None and self._cfg.reactions_enabled:
-            self._remember_relayed(message_id, payload, text)
+            self._remember_relayed(message_id, payload, text, idx)
 
     # --- reactions --------------------------------------------------------
 
@@ -954,7 +1011,8 @@ class Bridge:
             self._msglog_loaded = True
         return self._msglog
 
-    def _remember_relayed(self, message_id: int, payload: dict, text: str) -> None:
+    def _remember_relayed(self, message_id: int, payload: dict, text: str,
+                          channel_idx: Optional[int] = None) -> None:
         """Pair a mesh message with the Telegram copy it just became.
 
         The sender timestamp is the one every node agrees on -- the MeshCore
@@ -970,6 +1028,7 @@ class Bridge:
             timestamp=timestamp,
             text=text,
             author=_author_of(text),
+            channel_idx=channel_idx,
         )
 
     async def _apply_mesh_reaction(self, text: str) -> bool:
@@ -1062,10 +1121,16 @@ class Bridge:
             return
 
         who = (update.get("user") or {}).get("first_name") or "someone"
-        log.info("tg -> mesh: %s reacted %s to %r", who, mesh_emoji, target.body[:30])
+        # Back to the channel the message arrived on, not the main one: a
+        # reaction to something said in a topic belongs on that topic's
+        # channel, and the update itself carries no thread id to go by.
+        channel_idx = (target.channel_idx if target.channel_idx is not None
+                       else self._channel_idx)
+        log.info("tg -> mesh: %s reacted %s to %r (channel %d)",
+                 who, mesh_emoji, target.body[:30], channel_idx)
         try:
             async with self._send_lock:
-                result = await mesh.commands.send_chan_msg(self._channel_idx, body)
+                result = await mesh.commands.send_chan_msg(channel_idx, body)
             if getattr(result, "type", None) == EventType.ERROR:
                 log.warning("Mesh send error on reaction: %s", result.payload)
         except Exception as exc:  # noqa: BLE001 - a lost reaction is cosmetic
@@ -1143,7 +1208,8 @@ class Bridge:
         else:
             await self._tg.send_message(caption)
 
-    async def _relay_pixel_art(self, text: str, sender: str) -> bool:
+    async def _relay_pixel_art(self, text: str, sender: str,
+                               *, thread_id: Optional[int] = None) -> bool:
         """Send an MCOimg message as a picture. True when it was handled.
 
         Handled covers the failures too. Once a message is known to be nothing
@@ -1166,14 +1232,15 @@ class Bridge:
 
         if png is None:
             log.info("mesh -> tg: %s (%s)", description, payload.label)
-            await self._tg.send_message(caption)
+            await self._tg.send_message(caption, thread_id=thread_id)
             return True
 
         log.info("mesh -> tg: %s from %s, %d byte png", description, who or "?", len(png))
         if hasattr(self._tg, "send_photo"):
-            await self._tg.send_photo(png, caption=caption, filename="pixelart.png")
+            await self._tg.send_photo(png, caption=caption,
+                                      filename="pixelart.png", thread_id=thread_id)
         else:
-            await self._tg.send_message(caption)
+            await self._tg.send_message(caption, thread_id=thread_id)
         return True
 
     def _format_sender(self, payload: dict) -> str:
@@ -1279,13 +1346,171 @@ class Bridge:
         payload = result.payload
         return payload if isinstance(payload, dict) else {}
 
+    # --- bridged channels -------------------------------------------------
+    #
+    # The operations behind /newchannel and /leavechat. They live here rather
+    # than in the command router because they touch the node, the chat and
+    # the topic map together, and half-finishing is the thing to avoid: a
+    # channel on the radio with no topic is invisible, and a topic with no
+    # channel is a dead room people will still type into.
+
+    async def add_channel(self, raw_name: str) -> str:
+        """Create or join a hashtag channel and give it a topic. Returns a reply."""
+        try:
+            name = canonical_name(raw_name)
+        except ChannelNameError as exc:
+            return f"\u26a0\ufe0f {exc}."
+
+        existing = self._topics.by_name(name)
+        if existing is not None:
+            return (f"\u2139\ufe0f {name} is already bridged to its topic "
+                    f"(slot {existing.channel_idx}).")
+
+        if self._mesh is None:
+            return "\u26a0\ufe0f The mesh node is offline right now."
+        if self._tg is None:
+            return "\u26a0\ufe0f No Telegram client."
+        if not await self._ensure_forum():
+            return ("\u26a0\ufe0f This chat has no topics. Turn on Topics in the "
+                    "group settings and make me an admin with 'Manage topics', "
+                    "then try again.")
+
+        # The node first: a topic with no channel behind it is worse than no
+        # topic, and this is the step most likely to fail.
+        channel_idx = await self._ensure_channel(name, create=True)
+        if channel_idx is None:
+            return (f"\u26a0\ufe0f Couldn't add {name} to the node. Check the log "
+                    f"\u2014 most often there is no free channel slot.")
+
+        # The handler routes by slot number, and the machine channels are
+        # checked first, so a collision would quietly send this channel's
+        # traffic to the wardriving parser instead of to its topic.
+        clash = self._topics.by_channel(channel_idx)
+        if clash is not None and clash.name != name:
+            return (f"\u26a0\ufe0f {name} landed in slot {channel_idx}, which "
+                    f"{clash.name} is already bridged to. Not bridging it.")
+        if clash is None and channel_idx in self._known_channel_idx():
+            return (f"\u26a0\ufe0f {name} is slot {channel_idx}, which this relay "
+                    f"already uses for something else. Not bridging it.")
+
+        topic_id = await self._tg.create_forum_topic(name)
+        if topic_id is None:
+            return (f"\u26a0\ufe0f {name} is on the node (slot {channel_idx}) but I "
+                    f"couldn't create its topic. Give me 'Manage topics' and "
+                    f"run this again.")
+
+        entry = self._topics.add(name, channel_idx, topic_id)
+        log.info("Bridging %s (slot %d) to topic %d", name, channel_idx, topic_id)
+        # Say it in the new topic too, so the room isn't empty and silent.
+        await self._tg.send_message(
+            f"\U0001F195 {name} is bridged here. Anything said in this topic "
+            f"goes out on the mesh channel, and anything heard on it lands "
+            f"here. /leavechat ends it.",
+            thread_id=topic_id,
+        )
+        return (f"\u2705 {name} \u2192 its own topic (mesh slot {entry.channel_idx}). "
+                f"Its key comes from the name, so other relays that add the "
+                f"same name will match.")
+
+    async def leave_channel(self, thread_id: Optional[int], *,
+                            delete: bool = False) -> str:
+        """Stop bridging the channel this topic belongs to. Returns a reply."""
+        entry = self._topics.by_topic(thread_id)
+        if entry is None:
+            return ("\u26a0\ufe0f Run this inside the topic of the channel you want "
+                    "to leave. /channels lists them.")
+
+        # The map first. Whatever else fails after this, no more traffic
+        # crosses in either direction, which is what was actually asked for.
+        self._topics.remove(entry.name)
+        removed = await self._forget_channel(entry.channel_idx, entry.name)
+        log.info("Left %s (slot %d, topic %d)",
+                 entry.name, entry.channel_idx, entry.topic_id)
+
+        node_note = ("removed from the node"
+                     if removed else "left on the node \u2014 see the log")
+        if self._tg is None:
+            return f"\u2705 Stopped bridging {entry.name} ({node_note})."
+
+        if delete:
+            if await self._tg.delete_forum_topic(entry.topic_id):
+                # The topic is gone, so this has to be said in the main chat.
+                return (f"\u2705 Left {entry.name} ({node_note}) and deleted the "
+                        f"topic with everything in it.")
+            return (f"\u26a0\ufe0f Left {entry.name} ({node_note}) but couldn't "
+                    f"delete the topic. It is no longer bridged either way.")
+
+        await self._tg.send_message(
+            f"\U0001F44B No longer bridged. {entry.name} is {node_note}; nothing "
+            f"more will cross in either direction. This topic stays here, with "
+            f"its history, and is about to be closed.",
+            thread_id=entry.topic_id,
+        )
+        await self._tg.edit_forum_topic(entry.topic_id, f"{entry.name} (left)")
+        await self._tg.close_forum_topic(entry.topic_id)
+        return (f"\u2705 Left {entry.name} ({node_note}). Its topic is closed "
+                f"but still readable; delete it yourself, or use "
+                f"/leavechat delete next time.")
+
+    def bridged_channels(self) -> list:
+        """Every bridged channel, for /channels."""
+        return list(self._topics)
+
+    async def _ensure_forum(self) -> bool:
+        """Can this chat hold topics? Asked once a session, then remembered."""
+        if self._forum is None and self._tg is not None:
+            self._forum = await self._tg.is_forum()
+        return bool(self._forum)
+
+    async def _forget_channel(self, channel_idx: int, name: str) -> bool:
+        """Clear a channel slot on the node, so the radio stops hearing it."""
+        self._secrets.pop(channel_idx, None)
+        setter = getattr(self._mesh.commands, "set_channel", None) if self._mesh else None
+        if setter is None:
+            log.warning("Can't clear channel slot %d: no node, or no set_channel",
+                        channel_idx)
+            return False
+        try:
+            # An empty name is how a slot is freed; the node drops the key too.
+            result = await setter(channel_idx, "")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not clear channel slot %d (%s): %s", channel_idx, name, exc)
+            return False
+        if getattr(result, "type", None) == EventType.ERROR:
+            log.warning("Node refused to clear slot %d (%s): %s",
+                        channel_idx, name, result.payload)
+            return False
+        return True
+
+    async def _restore_bridged_channels(self) -> None:
+        """Re-find each bridged channel by name, in case its slot has moved.
+
+        The name and topic are stable; the slot is not. A node reflashed, or
+        a channel added by hand, can shuffle everything underneath us, and a
+        stale index means relaying somebody else's channel into the topic.
+        """
+        if not len(self._topics) or self._mesh is None:
+            return
+        for entry in list(self._topics):
+            found = await self._find_channel(entry.name)
+            if found is None:
+                log.warning(
+                    "%s is bridged to topic %d but the node has no such "
+                    "channel; its topic will stay quiet until it is re-added",
+                    entry.name, entry.topic_id)
+                continue
+            self._topics.rebind(entry.name, found)
+        log.info("Bridged channels: %s",
+                 ", ".join(f"{e.name}\u2192{e.channel_idx}" for e in self._topics)
+                 or "none")
+
     def _known_channel_idx(self) -> set:
         """Channel indices this relay is actively handling."""
         return {
             i
             for i in (self._channel_idx, self._wardriving_idx, self._proptest_idx)
             if i is not None
-        }
+        } | self._topics.channel_indices()
 
     @property
     def _filtering_by_type(self) -> bool:
@@ -1457,12 +1682,26 @@ class Bridge:
             if not text:
                 continue
 
+            # Which conversation this came from. A message in General has no
+            # thread id, and goes to the configured channel as it always has.
+            thread_id = message.get("message_thread_id")
+            bridged = self._topics.by_topic(thread_id)
+            target_idx = bridged.channel_idx if bridged else self._channel_idx
+
             # Commands are handled here rather than relayed. An unrecognised
             # one is left alone in case another bot in the group owns it, and
             # is not put on the mesh either.
             if text.startswith("/"):
                 if self._commands is not None:
-                    await self._commands.handle(text)
+                    await self._commands.handle(text, thread_id=thread_id)
+                continue
+
+            # A topic with no channel behind it is somebody else's thread --
+            # a General-topic sibling, or one left after /leavechat. Putting
+            # its traffic on the mesh would be a surprise.
+            if thread_id is not None and bridged is None:
+                log.debug("Ignoring a message in topic %s, which is not bridged",
+                          thread_id)
                 continue
 
             # This task outlives any single mesh session, so the node may be
@@ -1471,7 +1710,8 @@ class Bridge:
             if mesh is None:
                 log.warning("Dropping Telegram message; mesh node is offline")
                 await self._tg.send_message(
-                    "⚠️ Not sent — the mesh node is offline right now."
+                    "⚠️ Not sent — the mesh node is offline right now.",
+                    thread_id=thread_id,
                 )
                 continue
 
@@ -1491,12 +1731,15 @@ class Bridge:
                     # Space the transmissions out; back to back they hog the
                     # channel and are more likely to collide.
                     await asyncio.sleep(self._cfg.mesh_part_delay)
-                log.info("tg -> mesh: %s", f"{sender}: {body}" if sender else body)
+                log.info("tg -> mesh%s: %s",
+                         f" [{bridged.name}]" if bridged else "",
+                         f"{sender}: {body}" if sender else body)
 
                 if sender:
                     # A packet we built, so the name on the wire is the
                     # Telegram sender's rather than the radio's.
-                    failed = await self._send_named(sender, body)
+                    failed = await self._send_named(sender, body,
+                                                    channel_idx=target_idx)
                     if failed:
                         log.warning("Mesh send error: %s", failed)
                         break
@@ -1505,7 +1748,7 @@ class Bridge:
                 try:
                     async with self._send_lock:
                         result = await mesh.commands.send_chan_msg(
-                            self._channel_idx, body
+                            target_idx, body
                         )
                     if getattr(result, "type", None) == EventType.ERROR:
                         failed = str(result.payload)
@@ -1518,13 +1761,15 @@ class Bridge:
 
             if failed is not None:
                 await self._tg.send_message(
-                    f"⚠️ Only {index} of {len(parts)} part(s) went out — {failed}"
+                    f"⚠️ Only {index} of {len(parts)} part(s) went out — {failed}",
+                    thread_id=thread_id,
                 )
             elif dropped:
                 # Say so rather than let the tail vanish silently.
                 await self._tg.send_message(
                     f"⚠️ That was too long for the mesh: sent {len(parts)} part(s), "
-                    f"dropped {dropped} more. Raise MESH_MAX_PARTS or send less."
+                    f"dropped {dropped} more. Raise MESH_MAX_PARTS or send less.",
+                    thread_id=thread_id,
                 )
             elif len(parts) > 1:
                 log.info("Sent as %d parts", len(parts))
