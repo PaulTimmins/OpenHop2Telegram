@@ -22,6 +22,7 @@ posting the raw payload.
 
 from __future__ import annotations
 
+import re
 import struct
 import zlib
 from dataclasses import dataclass
@@ -1871,31 +1872,56 @@ class Payload:
 
     version: int  # 3 or 4
     text: str
+    sender: Optional[str] = None
 
     @property
     def label(self) -> str:
         return f"im{self.version}"
 
 
-def classify(text: str) -> Optional[Payload]:
+# "<name>: " in front of a payload, as MeshCore group text carries the sender.
+# Bounded so a long line of prose with a colon in it cannot look like a name.
+_SENDER_PREFIX_RE = re.compile(r"^(?P<name>[^\s:][^:]{0,62}):[ \t]*(?P<rest>\S+)$")
+
+
+def classify(text: str, *, allow_sender_prefix: bool = False) -> Optional[Payload]:
     """Is this whole message one MCOimg payload?
 
-    The rule every client follows: the entire trimmed message, and nothing
-    else. A bridge prefix like "MC@Alice: im3:..." stays text, which is why
-    this relay must not glue a sender onto one before deciding. The prefix is
-    lower case; `IM3:` is not an image anywhere in the ecosystem.
+    The rule every client follows: the entire trimmed message is the payload
+    and nothing else. A bridge tag like "MC@Alice: im3:..." stays text, which
+    is why nothing must be glued onto a message before this is decided. The
+    prefix is lower case; `IM3:` is not an image anywhere in the ecosystem.
+
+    `allow_sender_prefix` relaxes that by one step, for MeshCore group text,
+    which carries the sender's name in the body. Strictly read, pixel art can
+    therefore never render on a channel -- which is why the drawing apps send
+    channel pictures as binary app data instead. Since this relay only ever
+    reads these and never puts one back on the air, taking the name off and
+    showing the picture is strictly better for the person reading Telegram.
+    The name comes back on the caption.
     """
     stripped = text.strip()
     if len(stripped) > MAX_PAYLOAD_CHARS:
         return None
+
+    sender: Optional[str] = None
     # basE91 has no whitespace in its alphabet, so anything with a space or a
     # newline left in it is a payload with something else attached -- a caption,
     # a sender tag -- and the whole message is therefore text.
     if any(character.isspace() for character in stripped):
-        return None
+        if not allow_sender_prefix:
+            return None
+        match = _SENDER_PREFIX_RE.match(stripped)
+        if match is None:
+            return None
+        sender = match.group("name").strip()
+        stripped = match.group("rest")
+        if not sender:
+            return None
+
     for version, prefix in ((3, TEXT_PREFIX_V3), (4, TEXT_PREFIX_V4)):
         if stripped.startswith(prefix) and len(stripped) > len(prefix):
-            return Payload(version=version, text=stripped)
+            return Payload(version=version, text=stripped, sender=sender)
     return None
 
 

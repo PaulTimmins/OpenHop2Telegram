@@ -137,6 +137,8 @@ class Config:
     wardriving_pattern: str
     wardriving_min_alert_gap: float
     wardriving_create_channel: bool
+    render_pixel_art: bool
+    pixel_art_scale: int
     reconnect_min_delay: float
     reconnect_max_delay: float
     healthcheck_interval: float
@@ -255,6 +257,10 @@ class Config:
             wardriving_create_channel=_parse_bool(
                 os.getenv("WARDRIVING_CREATE_CHANNEL", ""), False
             ),
+            render_pixel_art=_parse_bool(os.getenv("RENDER_PIXEL_ART", ""), True),
+            # 0 picks a whole-number upscale from the image's own size. Pixel
+            # art is small enough that sending it at 1:1 is unreadable.
+            pixel_art_scale=max(0, int(os.getenv("PIXEL_ART_SCALE", "0"))),
             reconnect_min_delay=float(os.getenv("RECONNECT_MIN_DELAY", "5")),
             reconnect_max_delay=float(os.getenv("RECONNECT_MAX_DELAY", "300")),
             healthcheck_interval=float(os.getenv("HEALTHCHECK_INTERVAL", "45")),

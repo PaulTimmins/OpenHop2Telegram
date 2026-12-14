@@ -11,6 +11,7 @@ from typing import Optional
 from meshcore import MeshCore, EventType
 
 from . import grouptext
+from . import mcoimg
 from .config import NODE_TYPES, Config
 from .commands import CommandRouter, published_commands
 from .coordination import Coordinator
@@ -870,9 +871,46 @@ class Bridge:
             return
 
         sender = self._format_sender(payload)
+
+        if self._cfg.render_pixel_art and await self._relay_pixel_art(text, sender):
+            return
+
         log.info("mesh -> tg: %s%s", f"{sender}: " if sender else "", text)
         assert self._tg is not None
         await self._tg.send_message(f"\U0001F4E1 {sender}: {text}" if sender else f"\U0001F4E1 {text}")
+
+    async def _relay_pixel_art(self, text: str, sender: str) -> bool:
+        """Send an MCOimg message as a picture. True when it was handled.
+
+        Handled covers the failures too. Once a message is known to be nothing
+        but a payload there is no reading left in it for a person, so a drawing
+        this build cannot render becomes a one-line note rather than several
+        hundred characters of basE91 -- which is what used to reach the chat.
+        """
+        payload = mcoimg.classify(text, allow_sender_prefix=True)
+        if payload is None:
+            return False
+
+        assert self._tg is not None
+        # The name inside the message is what the sender's own client shows;
+        # the path hash is what our radio can vouch for. Prefer the former and
+        # keep the latter when it is all we have.
+        who = payload.sender or sender
+        scale = self._cfg.pixel_art_scale or None
+        png, description = mcoimg.render(payload, scale=scale)
+        caption = f"\U0001F3A8 {who}: {description}" if who else f"\U0001F3A8 {description}"
+
+        if png is None:
+            log.info("mesh -> tg: %s (%s)", description, payload.label)
+            await self._tg.send_message(caption)
+            return True
+
+        log.info("mesh -> tg: %s from %s, %d byte png", description, who or "?", len(png))
+        if hasattr(self._tg, "send_photo"):
+            await self._tg.send_photo(png, caption=caption, filename="pixelart.png")
+        else:
+            await self._tg.send_message(caption)
+        return True
 
     def _format_sender(self, payload: dict) -> str:
         """Sender prefix, at the configured path hash width."""

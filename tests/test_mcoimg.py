@@ -165,6 +165,36 @@ def main() -> int:
     check("classify rejects plain text", mcoimg.classify("hello everyone") is None)
     check("classify rejects overlong",
           mcoimg.classify("im3:" + "A" * mcoimg.MAX_PAYLOAD_CHARS) is None)
+    check("classify keeps sender None", mcoimg.classify(sample).sender is None)
+
+    # --- sender prefix, for MeshCore group text ---------------------------
+    named = mcoimg.classify(f"Alice: {sample}", allow_sender_prefix=True)
+    check("sender prefix parsed", named is not None and named.sender == "Alice")
+    check("sender prefix strips name", named is not None and named.text == sample)
+    check("sender prefix decodes", named is not None
+          and mcoimg.decode_text(named.text).width > 0)
+    check("sender prefix off by default",
+          mcoimg.classify(f"Alice: {sample}") is None)
+    check("sender prefix allows spaces in name",
+          (p := mcoimg.classify(f"Paul - Boston Edison: {sample}",
+                                allow_sender_prefix=True)) is not None
+          and p.sender == "Paul - Boston Edison")
+    check("sender prefix rejects two colons",
+          mcoimg.classify(f"a: b: {sample}", allow_sender_prefix=True) is None)
+    check("sender prefix rejects trailing text",
+          mcoimg.classify(f"Alice: {sample} hi", allow_sender_prefix=True) is None)
+    check("sender prefix rejects empty name",
+          mcoimg.classify(f": {sample}", allow_sender_prefix=True) is None)
+    check("sender prefix rejects long name",
+          mcoimg.classify(f"{'n' * 80}: {sample}", allow_sender_prefix=True) is None)
+    check("sender prefix rejects plain chatter",
+          mcoimg.classify("Alice: morning all", allow_sender_prefix=True) is None)
+    check("sender prefix still rejects uppercase",
+          mcoimg.classify(f"Alice: {sample.replace('im3:', 'IM3:')}",
+                          allow_sender_prefix=True) is None)
+    check("sender prefix works for im4",
+          (p := mcoimg.classify("Bob: im4:AAAA", allow_sender_prefix=True)) is not None
+          and p.version == 4 and p.sender == "Bob")
 
     # --- render -----------------------------------------------------------
     png, description = mcoimg.render(mcoimg.classify(sample))

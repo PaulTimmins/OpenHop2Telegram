@@ -1021,6 +1021,63 @@ WARDRIVING_PATTERN=^WD\|(?P<id>\w+)\|(?P<name>[^|]+)$
 
 Messages that don't parse are ignored rather than alerted on.
 
+## Pixel art
+
+MeshCore clients can send small drawings over the mesh. In a text message they
+look like this, and nothing else:
+
+```
+im3:2nTxb8bL@u#f!+~Xv(}LpQrfRJ+tBMPKr*JTvu0t6EbJbeD"%qhto7o)L(...
+```
+
+That is a 48x22 picture in basE91. Relayed as-is it is several hundred
+characters of noise in the chat, so the relay decodes it and posts the picture
+instead:
+
+```
+🎨 Alice: 48x22 pixel art            [PNG attached]
+```
+
+On by default; `RENDER_PIXEL_ART=false` turns it off and you get the raw text
+back. Decoding is pure Python with no new dependency, and the PNG is upscaled
+by a whole number so the pixels stay square and visible — a 16x16 image is a
+speck otherwise. `PIXEL_ART_SCALE` overrides the factor; `1` sends it at 1:1.
+
+### What is and isn't decoded
+
+`im3:` is the raster format and is fully supported: all eight containers and
+all sixteen compression algorithms, checked against the 39 official decoder
+fixtures (`python3 tests/test_mcoimg.py`).
+
+`im4:` is a different format — a vector document, sixteen drawing opcodes, no
+reference implementation outside Dart. It is recognised but not drawn, and
+you get a line saying so rather than the payload:
+
+```
+🎨 Alice: im4 drawing (230 chars, not rendered)
+```
+
+A corrupt `im3:` is reported the same way. Once a message is known to be
+nothing but a payload there is no reading left in it for a person, so the
+relay never falls back to posting the basE91.
+
+### The sender name
+
+Every client agrees that a message is a picture only when the *whole* message
+is the payload — a tag in front of it, like `MC@Alice: im3:...`, makes it
+text again. That is why the drawing apps send channel pictures as binary app
+data rather than text.
+
+MeshCore group text carries the sender's name in the body, so a strict reading
+would mean pixel art never renders on a channel at all. This relay therefore
+takes one `Name: ` off the front before deciding, and puts the name on the
+caption. It only ever reads these and never puts one back on the air, so
+nothing downstream can be confused by it.
+
+Binary channel pictures — what MeshCore One's Pixel Paint sends — are a
+separate transport the relay does not subscribe to, so those don't arrive at
+all yet.
+
 ## New node / repeater alerts
 
 When a node the relay hasn't seen before starts advertising, it posts a line to
