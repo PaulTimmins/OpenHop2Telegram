@@ -142,7 +142,7 @@ dedicated `openhop` user — edit `User`, `Group`, `WorkingDirectory`,
 ```bash
 # create a service user (optional) and place the project
 sudo useradd --system --home /opt/openhop-telegram-relay --shell /usr/sbin/nologin openhop
-sudo cp -r openhop-telegram-relay /opt/
+sudo git clone https://github.com/PaulTimmins/OpenHop2Telegram.git /opt/openhop-telegram-relay
 sudo python3 -m venv /opt/openhop-telegram-relay/.venv
 sudo /opt/openhop-telegram-relay/.venv/bin/pip install -r /opt/openhop-telegram-relay/requirements.txt
 sudo chown -R openhop:openhop /opt/openhop-telegram-relay
@@ -170,6 +170,85 @@ sudo chmod 600 /opt/openhop-telegram-relay/.env
 
 > On macOS there is no systemd — use a `launchd` plist (or just run `python -m relay`
 > in a `tmux`/`screen` session) instead.
+
+## Updating
+
+```bash
+cd /opt/openhop-telegram-relay && sudo -u openhop git pull && sudo -u openhop .venv/bin/pip install -qr requirements.txt --upgrade && sudo systemctl restart openhop-telegram-relay
+```
+
+Then watch it come back:
+
+```bash
+journalctl -u openhop-telegram-relay -f
+```
+
+Nothing the relay owns at runtime is tracked by git — `.env`, `seen_nodes.json`,
+`wardrivers.json`, `relayed.json`, `time_sync.json`, the CSVs and `.venv/` are
+all ignored — so a pull cannot overwrite your config or lose your state. New
+settings arrive in `.env.example` with defaults that keep the old behaviour, so
+`.env` only needs touching when you want to change something.
+
+The dependency upgrade is not optional busywork: some features need a newer
+`meshcore` than the one pinned in `requirements.txt`, and skipping it makes
+them quietly do nothing rather than fail loudly.
+
+To see what is actually running, which is the first question worth asking when
+a feature seems absent:
+
+```bash
+sudo -u openhop git -C /opt/openhop-telegram-relay log --oneline -1
+```
+
+### If the unit files changed
+
+`openhop-telegram-relay.service` and the timesync units are tracked, but the
+copies systemd reads live in `/etc`. A pull does not update those:
+
+```bash
+sudo cp /opt/openhop-telegram-relay/openhop-*.{service,timer} /etc/systemd/system/ && sudo systemctl daemon-reload
+```
+
+### If git says it is not a repository
+
+Installs made before this section used `cp -r`, which leaves no way to update.
+Convert it in place, once. Because every runtime file is ignored, this adopts
+the directory rather than replacing it:
+
+```bash
+cd /opt/openhop-telegram-relay && sudo -u openhop git init -q && sudo -u openhop git symbolic-ref HEAD refs/heads/main && sudo -u openhop git remote add origin https://github.com/PaulTimmins/OpenHop2Telegram.git && sudo -u openhop git fetch -q origin && sudo -u openhop git reset -q origin/main && sudo -u openhop git branch -q --set-upstream-to=origin/main
+```
+
+The branch name is forced rather than left to `init.defaultBranch`, and the
+upstream is set explicitly — without those two, a later `git pull` fails with
+"no tracking information" on a freshly initialised repository.
+
+That sets the branch without touching a single file, so `git status` now shows
+exactly how your copy differs from the repo — an old copy will list most of
+`relay/` as modified or deleted, which is just the update you have not taken
+yet:
+
+```bash
+sudo -u openhop git -C /opt/openhop-telegram-relay status --short
+```
+
+Look before you leap. **If you edited `openhop-telegram-relay.service` in
+place** — the install above tells you to, when your paths differ — it appears
+here and the next step discards your version. That is usually harmless, since
+systemd reads the copy in `/etc`, but do not re-copy the unit to `/etc`
+afterwards without editing it again.
+
+When you are happy to discard those differences, take the repo's version:
+
+```bash
+sudo -u openhop git -C /opt/openhop-telegram-relay checkout -- .
+```
+
+Then restart, and from now on the normal update above works:
+
+```bash
+sudo -u openhop /opt/openhop-telegram-relay/.venv/bin/pip install -qr /opt/openhop-telegram-relay/requirements.txt --upgrade && sudo systemctl restart openhop-telegram-relay
+```
 
 ## Chat commands
 
