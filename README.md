@@ -1146,9 +1146,9 @@ speck otherwise. `PIXEL_ART_SCALE` overrides the factor; `1` sends it at 1:1.
 all sixteen compression algorithms, checked against the 39 official decoder
 fixtures (`python3 tests/test_mcoimg.py`).
 
-`im4:` is a different format — a vector document, sixteen drawing opcodes, no
-reference implementation outside Dart. It is recognised but not drawn, and
-you get a line saying so rather than the payload:
+`im4:` is a different format — a vector document rather than a bitmap, with
+no implementation outside Dart. It is recognised but not drawn, and you get a
+line saying so rather than the payload:
 
 ```
 🎨 Alice: im4 drawing (230 chars, not rendered)
@@ -1157,6 +1157,50 @@ you get a line saying so rather than the payload:
 A corrupt `im3:` is reported the same way. Once a message is known to be
 nothing but a payload there is no reading left in it for a person, so the
 relay never falls back to posting the basE91.
+
+### Where im4 stands
+
+Decoding `im4:` is a bigger job than `im3:` was, and the reason is not the
+format — it is that until now there was nothing to check a port against.
+
+| Piece | Reference | Size |
+|---|---|---|
+| Command stream decoder | `mcoimg_v4_codec.dart` | 4,065 lines; decode ≈1,400 |
+| Document model | `mcoimg_v4_model.dart` | 591 lines |
+| Renderer (normative) | `mco_image_v4_view.dart` | 731 lines |
+| Raster layers | a v3 body without its nonce | **already decoded here** |
+| Text figures | MCOtxt v1, a separate protocol | 57 KB codec, 7 frozen language models |
+
+Three things make it harder than the raster format. You have to *draw* it —
+v3 hands you pixels, v4 hands you a display list, and the spec makes non-zero
+fill, square caps and miter joins normative, so rendering means a real 2D
+rasteriser. Text figures pull in a whole second protocol, and then a font to
+draw the result with, which the format deliberately never transmits. And
+upstream publishes fixture sets for v2 and v3 but not for v4: generating them
+is a step in its own porting plan, which both the JavaScript and C++ ports
+are still waiting on.
+
+So that step is done here first:
+
+```bash
+python3 scripts/generate_mcoimg_v4_vectors.py --out tests/fixtures/mcoimg-v4-vectors.json
+```
+
+That runs the reference Dart codec and writes
+[the vector set](tests/fixtures/mcoimg-v4-vectors.json) — 166 cases covering
+every figure kind, all sixteen palette profiles, both document modes, and
+both failure classes, with 86 decodes, 35 canonical encodings and 45
+rejections. Nothing in it is transcribed by hand, which is the only way a
+port of a bit-packed format earns any trust. `python3
+tests/test_mcoimg_v4_vectors.py` guards its coverage.
+
+The codec chain imports no Flutter, so the generator needs only the Dart SDK:
+across its 25 files the sole borrowed symbols are `Color`, `debugPrint` and
+one protocol constant, and a twenty-line shim replaces the SDK entirely.
+
+Text figures and raster layers are thin in the set — three vectors each — so
+a port that skipped both and drew vectors only would still be answerable to
+most of it.
 
 ### The sender name
 
