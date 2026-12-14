@@ -1146,41 +1146,44 @@ speck otherwise. `PIXEL_ART_SCALE` overrides the factor; `1` sends it at 1:1.
 all sixteen compression algorithms, checked against the 39 official decoder
 fixtures (`python3 tests/test_mcoimg.py`).
 
-`im4:` is a different format — a vector document rather than a bitmap, with
-no implementation outside Dart. It is recognised but not drawn, and you get a
-line saying so rather than the payload:
+`im4:` is a different format — a vector document rather than a bitmap — and
+is now drawn too. Shapes, strokes, fills, groups and embedded raster layers
+all render; the captions name a drawing rather than pixel art:
 
 ```
-🎨 Alice: im4 drawing (230 chars, not rendered)
+🎨 Alice: 64x48 drawing
 ```
 
-A corrupt `im3:` is reported the same way. Once a message is known to be
-nothing but a payload there is no reading left in it for a person, so the
-relay never falls back to posting the basE91.
+The one thing not drawn is **text figures**. The words inside them travel as
+MCOtxt v1, a separate protocol with its own trained language tables, and the
+format deliberately never sends a font — so there is nothing to draw them
+with. A text figure is still parsed exactly, which keeps everything after it
+in the stream correct, and the caption says what was left out:
 
-### Where im4 stands
+```
+🎨 Alice: 64x48 drawing (2 text labels not drawn)
+```
 
-Decoding `im4:` is a bigger job than `im3:` was, and the reason is not the
-format — it is that until now there was nothing to check a port against.
+A drawing that uses something this build lacks is reported as that, not as
+damage, because the two deserve different answers:
 
-| Piece | Reference | Size |
-|---|---|---|
-| Command stream decoder | `mcoimg_v4_codec.dart` | 4,065 lines; decode ≈1,400 |
-| Document model | `mcoimg_v4_model.dart` | 591 lines |
-| Renderer (normative) | `mco_image_v4_view.dart` | 731 lines |
-| Raster layers | a v3 body without its nonce | **already decoded here** |
-| Text figures | MCOtxt v1, a separate protocol | 57 KB codec, 7 frozen language models |
+```
+🎨 Alice: im4 drawing this build cannot read (MCOtxt: unknown codec version 2)
+```
 
-Three things make it harder than the raster format. You have to *draw* it —
-v3 hands you pixels, v4 hands you a display list, and the spec makes non-zero
-fill, square caps and miter joins normative, so rendering means a real 2D
-rasteriser. Text figures pull in a whole second protocol, and then a font to
-draw the result with, which the format deliberately never transmits. And
-upstream publishes fixture sets for v2 and v3 but not for v4: generating them
-is a step in its own porting plan, which both the JavaScript and C++ ports
-are still waiting on.
+A corrupt payload of either version is reported as undecodable. Once a
+message is known to be nothing but a payload there is no reading left in it
+for a person, so the relay never falls back to posting the basE91.
 
-So that step is done here first:
+### How im4 got ported
+
+Decoding `im4:` was a bigger job than `im3:` was, and the reason was not the
+format — it was that there was nothing to check a port against. Upstream
+publishes fixture sets for v2 and v3 but not for v4: generating them is a
+step in its own porting plan, which both the JavaScript and C++ ports are
+still waiting on.
+
+So that step was done here first:
 
 ```bash
 python3 scripts/generate_mcoimg_v4_vectors.py --out tests/fixtures/mcoimg-v4-vectors.json
@@ -1191,16 +1194,44 @@ That runs the reference Dart codec and writes
 every figure kind, all sixteen palette profiles, both document modes, and
 both failure classes, with 86 decodes, 35 canonical encodings and 45
 rejections. Nothing in it is transcribed by hand, which is the only way a
-port of a bit-packed format earns any trust. `python3
-tests/test_mcoimg_v4_vectors.py` guards its coverage.
+port of a bit-packed format earns any trust.
 
-The codec chain imports no Flutter, so the generator needs only the Dart SDK:
-across its 25 files the sole borrowed symbols are `Color`, `debugPrint` and
-one protocol constant, and a twenty-line shim replaces the SDK entirely.
+The generator needs a Dart SDK and a checkout of the reference app, and is
+not needed to run the relay — the vectors it produces are committed. Its one
+trick is that the codec chain imports no Flutter, so a twenty-line shim
+standing in for `Color` lets the reference test suite run under plain
+`dart test` instead of a widget harness.
 
-Text figures and raster layers are thin in the set — three vectors each — so
-a port that skipped both and drew vectors only would still be answerable to
-most of it.
+The port itself is in three pieces:
+
+| Piece | Where | What it does |
+|---|---|---|
+| Command stream decoder | [`relay/mcoimg_v4.py`](relay/mcoimg_v4.py) | Bits to a figure list |
+| Rasteriser | [`relay/mcoimg_v4_render.py`](relay/mcoimg_v4_render.py) | Figures to pixels |
+| Raster layers | [`relay/mcoimg.py`](relay/mcoimg.py) | The v3 decoder, reused as-is |
+
+Both suites run on a bare `python3` with nothing installed:
+
+```bash
+python3 tests/test_mcoimg_v4_vectors.py && python3 tests/test_mcoimg_v4_render.py
+```
+
+The first decodes all 166 vectors and compares the result against the
+reference's own document dump, figure for figure, and checks that all 45 bad
+payloads fail with the same class the reference assigns. The second checks
+the drawing: that shapes land in the right cells, that the non-zero fill rule
+really is non-zero (a pentagram's middle fills), that clipping drops what
+falls off the canvas, and that every one of the 121 generated documents draws
+without a crash.
+
+Rendering is drawn straight at the output size rather than drawn small and
+enlarged, so curves come out smooth without antialiasing — which is just as
+well, since the output is a palette image with no alpha to blend into. The
+spec leaves antialiasing to the implementation and fixes everything that
+matters: geometry, non-zero fill, square caps, miter joins. Those are matched
+against the reference renderer, including the corner order that turns three
+control points into a rectangle and the rule that an ellipse too flat to see
+is drawn as its own axis.
 
 ### The sender name
 

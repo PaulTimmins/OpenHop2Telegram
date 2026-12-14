@@ -201,7 +201,8 @@ def main() -> int:
     check("render returns png", png is not None and png[:4] == b"\x89PNG")
     check("render describes size", "x" in description)
     png, description = mcoimg.render(mcoimg.Payload(version=4, text="im4:AAAA"))
-    check("render skips im4", png is None and "not rendered" in description)
+    check("render calls a truncated im4 undecodable",
+          png is None and "undecodable" in description, description)
     png, description = mcoimg.render(mcoimg.Payload(version=3, text="im3:!!!!!!!!"))
     check("render survives junk", png is None and "undecodable" in description)
 
@@ -296,8 +297,17 @@ def main() -> int:
     check("render_app_payload draws a picture",
           png is not None and png[:4] == b"\x89PNG", description)
     png, description = mcoimg.render_app_payload(bytes([mcoimg.SUBTYPE_VERSION_V4, 0, 0]))
-    check("render_app_payload calls v4 a drawing",
-          png is None and "not rendered" in description, description)
+    check("render_app_payload calls truncated v4 undecodable",
+          png is None and "undecodable" in description, description)
+    # A real v4 document, over the binary route, end to end. The bytes are a
+    # 16x16 master8 drawing from the generated conformance vectors: two dots.
+    v4_body = bytes.fromhex("00080f22248ee003")
+    png, description = mcoimg.render_app_payload(
+        bytes([mcoimg.SUBTYPE_VERSION_V4]) + v4_body)
+    check("render_app_payload draws a v4 document",
+          png is not None and png[:4] == b"\x89PNG", description)
+    check("a v4 drawing is described as one",
+          "drawing" in description and "16x16" in description, description)
     png, description = mcoimg.render_app_payload(
         bytes([mcoimg.SUBTYPE_VERSION_V3, 0xFF, 0xFF]))
     check("render_app_payload calls junk undecodable",

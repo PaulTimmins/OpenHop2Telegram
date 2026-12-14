@@ -1925,22 +1925,53 @@ def classify(text: str, *, allow_sender_prefix: bool = False) -> Optional[Payloa
     return None
 
 
+def _render_v4(body: bytes, *, scale: Optional[int]) -> tuple[Optional[bytes], str]:
+    """Decode and draw a v4 vector document.
+
+    Imported here rather than at the top of the file because the v4 decoder
+    is built on this module's v3 one -- it needs `decode_body` for raster
+    layers -- so importing it the other way round at module level would be a
+    cycle. Deferring it also keeps the v3 path free of the drawing code.
+    """
+    from . import mcoimg_v4, mcoimg_v4_render
+
+    try:
+        document = mcoimg_v4.decode_body(body)
+    except Unsupported as exc:
+        # Not damage: the sender used something this build does not have.
+        return None, f"im4 drawing this build cannot read ({exc})"
+    except MCOImgError as exc:
+        return None, f"im4 drawing, undecodable ({exc})"
+
+    image, skipped_text = mcoimg_v4_render.render(document, scale=scale)
+    note = f"{document.width}x{document.height} drawing"
+    if skipped_text:
+        # Say what was left out rather than quietly showing a drawing with
+        # holes in it; the words are a whole second format we do not read.
+        note += (f" ({skipped_text} text label"
+                 f"{'s' if skipped_text != 1 else ''} not drawn)")
+    # The renderer has already drawn at the size we want, so nothing is
+    # scaled a second time on the way out.
+    return image.to_png(scale=1), note
+
+
 def render(
     payload: Payload, *, scale: Optional[int] = None
 ) -> tuple[Optional[bytes], str]:
     """Turn a payload into (png, description).
 
-    `png` is None when there is nothing to show -- a v4 drawing, or a v3 body
-    this decoder choked on -- and the description says why, so the caller can
-    post something honest instead of the raw basE91.
+    `png` is None when there is nothing to show -- a body this decoder choked
+    on, or one using a feature it lacks -- and the description says which, so
+    the caller can post something honest instead of the raw basE91.
     """
-    if payload.version != 3:
-        return None, f"{payload.label} drawing ({len(payload.text)} chars, not rendered)"
+    if len(payload.text) > MAX_PAYLOAD_CHARS:
+        return None, f"{payload.label} image, undecodable (payload is implausibly long)"
+    prefix = TEXT_PREFIX_V3 if payload.version == 3 else TEXT_PREFIX_V4
     try:
-        image = decode_text(payload.text)
+        app_payload = base91_decode(payload.text[len(prefix):])
     except MCOImgError as exc:
         return None, f"{payload.label} image, undecodable ({exc})"
-    return image.to_png(scale=scale), f"{image.width}x{image.height} pixel art"
+    return render_app_payload(app_payload, scale=scale)
 
 
 # --- The binary channel route -------------------------------------------
@@ -2007,11 +2038,15 @@ def is_mcoimg(app_payload: bytes) -> bool:
 def render_app_payload(
     app_payload: bytes, *, scale: Optional[int] = None
 ) -> tuple[Optional[bytes], str]:
-    """`render`, for a payload that arrived over the binary route."""
+    """`render`, for a payload that arrived over the binary route.
+
+    Both routes meet here: once basE91 is undone the text route carries these
+    same bytes, so the subtype byte is the only thing that picks the format.
+    """
+    if app_payload[:1] == bytes([SUBTYPE_VERSION_V4]):
+        return _render_v4(app_payload[1:], scale=scale)
     try:
         image = decode_app_payload(app_payload)
-    except Unsupported:
-        return None, f"im4 drawing ({len(app_payload)} bytes, not rendered)"
     except MCOImgError as exc:
         return None, f"im3 image, undecodable ({exc})"
     return image.to_png(scale=scale), f"{image.width}x{image.height} pixel art"

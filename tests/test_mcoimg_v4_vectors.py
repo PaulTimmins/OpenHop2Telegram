@@ -1,26 +1,58 @@
 #!/usr/bin/env python3
-"""Guards the MCOimg v4 vector set's shape and coverage.
+"""Runs the MCOimg v4 decoder against the generated conformance vectors.
 
-There is no v4 decoder here yet, so this checks nothing about our code. What
-it checks is the fixture set itself: that it is well formed, and that it
-still covers every figure kind, palette profile, mode and failure class it
-covered when it was generated.
+Two jobs. First the fixture set itself is checked for shape and coverage:
+it is generated rather than written, by
+`scripts/generate_mcoimg_v4_vectors.py` against a moving upstream, so a
+regeneration that quietly produced half the vectors would otherwise look like
+success. Then every vector is decoded and compared with what the reference
+Dart produced from the same bytes.
 
-That matters because the set is generated rather than written, by
-`scripts/generate_mcoimg_v4_vectors.py` against a moving upstream. A
-regeneration that quietly produced half the vectors, or dropped the text
-figures, would otherwise look like success.
+The comparison is the reference's own document dump, figure for figure, which
+is why the port's `describe()` reproduces that format exactly rather than
+inventing a prettier one.
+
+Two fields are compared only on `decode` vectors. An `encode` vector records
+the encoder's *input* document, whose palette may hold colours the drawing
+never uses and whose mode is the one the encoder is about to overwrite; both
+legitimately differ from anything a decoder can produce.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import sys
+import types
 from collections import Counter
 from pathlib import Path
 
-VECTORS = Path(__file__).parent / "fixtures" / "mcoimg-v4-vectors.json"
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+VECTORS = ROOT / "tests" / "fixtures" / "mcoimg-v4-vectors.json"
+
+
+def _load_relay_module(name: str):
+    """Import one relay module without running the package's __init__.
+
+    Same reason as the other suites: `relay/__init__.py` pulls in httpx, and
+    a pure decoder should be checkable on a laptop without the daemon's
+    dependencies installed.
+    """
+    if "relay" not in sys.modules:
+        package = types.ModuleType("relay")
+        package.__path__ = [str(ROOT / "relay")]
+        sys.modules["relay"] = package
+    full = f"relay.{name}"
+    if full in sys.modules:
+        return sys.modules[full]
+    spec = importlib.util.spec_from_file_location(full, ROOT / "relay" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full] = module
+    spec.loader.exec_module(module)
+    return module
 
 # What the suite covered when it was generated from tag 9.5.3-mod-1.14.0.
 # A later tag may legitimately add more; losing any of these is a regression.
@@ -46,6 +78,88 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         passed += 1
     else:
         failed.append(f"{name}{(': ' + detail) if detail else ''}")
+
+
+# A text figure's words are not decoded here -- that would mean MCOtxt and a
+# font the format never sends -- so the quoted string is blanked on both
+# sides before comparing. Everything else about a text figure is checked.
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def _without_words(line: str) -> str:
+    return _QUOTED.sub('""', line)
+
+
+def check_decoder(vectors: list[dict]) -> None:
+    mcoimg_v4 = _load_relay_module("mcoimg_v4")
+    mcoimg = sys.modules["relay.mcoimg"]
+
+    decoded = rejected = 0
+    for vector in vectors:
+        name = vector["name"]
+        # An encode vector has no body; the canonical document is a body
+        # once a nonce is in front of it, which is what the format says.
+        body = (bytes.fromhex(vector["body"]) if "body" in vector
+                else bytes([0]) + bytes.fromhex(vector["canonicalDocument"]))
+
+        if vector["kind"] == "reject":
+            wanted = (mcoimg_v4.Unsupported
+                      if vector["failure"] == "MCOImageUnsupportedFormatException"
+                      else mcoimg.InvalidPayload)
+            try:
+                mcoimg_v4.decode_body(body)
+                check(f"rejects {name}", False, "decoded without error")
+            except wanted:
+                rejected += 1
+            except Exception as exc:  # noqa: BLE001
+                check(f"rejects {name}", False,
+                      f"wanted {vector['failure']}, got {type(exc).__name__}: {exc}")
+            continue
+
+        try:
+            document = mcoimg_v4.decode_body(body)
+        except Exception as exc:  # noqa: BLE001
+            check(f"decodes {name}", False, f"{type(exc).__name__}: {exc}")
+            continue
+
+        problems = []
+        if (document.width, document.height) != (vector["width"], vector["height"]):
+            problems.append(f"{document.width}x{document.height} "
+                            f"vs {vector['width']}x{vector['height']}")
+        if mcoimg_v4.profile_name(document.profile) != vector["paletteProfile"]:
+            problems.append(f"profile {mcoimg_v4.profile_name(document.profile)}")
+        background = (None if document.background is None
+                      else document.palette[document.background])
+        if background != vector["background"]:
+            problems.append(f"background {background} vs {vector['background']}")
+        if vector["kind"] == "decode":
+            mode = "mixed" if document.is_mixed else "vector"
+            if mode != vector["mode"]:
+                problems.append(f"mode {mode} vs {vector['mode']}")
+            if document.palette != vector["palette"]:
+                problems.append(f"palette {document.palette} vs {vector['palette']}")
+
+        got = [_without_words(line) for line in document.describe()]
+        want = [_without_words(line) for line in vector["figures"]]
+        if got != want:
+            for index, (left, right) in enumerate(zip(got, want)):
+                if left != right:
+                    problems.append(f"figure {index}: {left!r} vs {right!r}")
+                    break
+            else:
+                problems.append(f"{len(got)} figures vs {len(want)}")
+
+        if problems:
+            check(f"decodes {name}", False, "; ".join(problems))
+        else:
+            decoded += 1
+
+    expected_decodes = sum(1 for v in vectors if v["kind"] != "reject")
+    expected_rejects = len(vectors) - expected_decodes
+    check(f"all {expected_decodes} drawings match the reference, figure for figure",
+          decoded == expected_decodes, f"{decoded} did")
+    check(f"all {expected_rejects} bad payloads fail the same way",
+          rejected == expected_rejects, f"{rejected} did")
 
 
 def main() -> int:
@@ -110,6 +224,8 @@ def main() -> int:
     # carry, so losing its coverage would be easy not to notice.
     check("the transport tail is covered",
           any("targetName" in v or "replyTimestamp" in v for v in vectors))
+
+    check_decoder(vectors)
 
     print(f"{passed} checks passed, {len(failed)} failed "
           f"(over {len(vectors)} generated vectors)")
