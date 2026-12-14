@@ -106,8 +106,26 @@ Three things that trip people up:
 - **Stop the relay first.** Telegram permits only one `getUpdates` consumer per
   bot, so the script and a running relay would compete for updates.
 
-Group ids are negative, and supergroup ids start with `-100`. If a group is
-later upgraded to a supergroup its id changes, so `.env` needs updating.
+Group ids are negative, and supergroup ids start with `-100`.
+
+A basic group becomes a supergroup the moment it needs a feature only
+supergroups have — promoting a bot to administrator can do it — and **its id
+changes when that happens**. Every call then fails with a 400, which used to
+mean a dead relay until somebody went looking for the new id by hand.
+
+It no longer does. Telegram returns the new id in the body of that first
+failure, so the relay takes it, retries the call that failed, and writes the
+new value into `.env` so the next restart already knows it:
+
+```
+WARNING relay.telegram: The chat became a supergroup: id -12345 is now -1001999888777
+INFO    relay.bridge: Saved the new chat id to /opt/openhop-telegram-relay/.env
+```
+
+Only that one line of `.env` is rewritten — comments, order, spacing, line
+endings and the file's permissions all stay as they were. If there is nothing
+to write to, or the file is read-only, the relay says so and carries on with
+the new id for that run.
 
 ## Run
 

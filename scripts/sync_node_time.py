@@ -27,7 +27,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from meshcore import MeshCore  # noqa: E402
 
-from relay.config import Config  # noqa: E402
+from relay.config import Config, persist_setting  # noqa: E402
 from relay.logging_setup import configure  # noqa: E402
 from relay.coordination import Coordinator  # noqa: E402
 from relay.metrics import MetricsCollector, MetricsWriter  # noqa: E402
@@ -414,7 +414,14 @@ async def run(args: argparse.Namespace) -> int:
         header = "\U0001F551 Node clock check"
         if args.dry_run:
             header += " (dry run)"
-        tg = TelegramClient(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        # This runs on a timer, so it may well be the first thing to notice
+        # the chat became a supergroup; saving the new id here means the
+        # relay does not have to discover it all over again.
+        tg = TelegramClient(
+            cfg.telegram_bot_token,
+            cfg.telegram_chat_id,
+            on_chat_migrated=lambda new: persist_setting("TELEGRAM_CHAT_ID", new),
+        )
         try:
             await tg.send_message(f"{header}\n{report}")
         finally:

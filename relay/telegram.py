@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Callable, Optional
 
 import httpx
 
@@ -84,9 +84,11 @@ class TelegramError(RuntimeError):
 class TelegramClient:
     """Just enough of the Bot API: send a message, and long-poll for updates."""
 
-    def __init__(self, token: str, chat_id: str, *, poll_timeout: int = 50):
+    def __init__(self, token: str, chat_id: str, *, poll_timeout: int = 50,
+                 on_chat_migrated: Optional[Callable[[str], None]] = None):
         self._base = f"https://api.telegram.org/bot{token}"
         self._chat_id = str(chat_id)
+        self._on_chat_migrated = on_chat_migrated
         self._poll_timeout = poll_timeout
         # Read timeout must exceed the long-poll timeout.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(poll_timeout + 15))
@@ -290,7 +292,8 @@ class TelegramClient:
         except Exception as exc:  # noqa: BLE001
             log.debug("Could not prime Telegram offset: %s", exc)
 
-    async def _call(self, method: str, *, json: Optional[dict] = None):
+    async def _call(self, method: str, *, json: Optional[dict] = None,
+                    _follow_migration: bool = True):
         """Call a Bot API method, raising TelegramError with what it said.
 
         Deliberately not raise_for_status(): that reports the status line and
@@ -303,6 +306,35 @@ class TelegramClient:
             data = resp.json()
         except ValueError:
             data = {}
-        if resp.is_error or not data.get("ok"):
-            raise TelegramError(method, resp.status_code, data)
-        return data["result"]
+        if not resp.is_error and data.get("ok"):
+            return data["result"]
+
+        error = TelegramError(method, resp.status_code, data)
+        migrated = error.parameters.get("migrate_to_chat_id")
+        if migrated is None or not _follow_migration:
+            raise error
+
+        # Telegram has handed us the new id. Adopting it costs nothing, and
+        # the alternative is every call failing until someone notices and
+        # edits a file by hand.
+        self.adopt_chat_id(str(migrated))
+        if json and "chat_id" in json:
+            json = {**json, "chat_id": self._chat_id}
+        # Once only: a second migration reply to the retry would mean we are
+        # being bounced around, and that is worth failing on.
+        return await self._call(method, json=json, _follow_migration=False)
+
+    def adopt_chat_id(self, chat_id: str) -> None:
+        """Switch to a new chat id for this run, and try to make it stick."""
+        if chat_id == self._chat_id:
+            return
+        log.warning("The chat became a supergroup: id %s is now %s",
+                    self._chat_id, chat_id)
+        self._chat_id = chat_id
+        if self._on_chat_migrated is None:
+            return
+        try:
+            self._on_chat_migrated(chat_id)
+        except Exception as exc:  # noqa: BLE001 - saving is a bonus, not the job
+            log.warning("Could not record the new chat id (%s); this run is "
+                        "fine but the next restart will need it again", exc)

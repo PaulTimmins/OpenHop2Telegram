@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 try:
@@ -11,6 +15,92 @@ try:
 except ImportError:  # python-dotenv is optional at runtime
     def load_dotenv(*_args, **_kwargs):  # type: ignore
         return False
+
+
+log = logging.getLogger(__name__)
+
+
+def env_file_path() -> Optional[Path]:
+    """Where the .env we loaded actually lives, if there is one at all.
+
+    Under systemd the settings arrive through EnvironmentFile as well, so a
+    missing file is normal rather than an error -- it just means there is
+    nothing here to rewrite.
+    """
+    try:
+        from dotenv import find_dotenv
+    except ImportError:
+        candidate = Path.cwd() / ".env"
+        return candidate if candidate.is_file() else None
+    found = find_dotenv(usecwd=True)
+    return Path(found) if found else None
+
+
+def persist_setting(name: str, value: str, path: Optional[Path] = None) -> Optional[Path]:
+    """Rewrite one setting in the .env, leaving every other line alone.
+
+    Returns the file written, or None when there was nothing to write to or
+    the write failed -- never raises. A setting the relay worked out for
+    itself is worth saving, but not at the cost of taking the daemon down or
+    mangling a file that holds the bot token.
+
+    The last uncommented assignment wins, because that is the one the loader
+    would have used. When the setting isn't in the file at all it is appended
+    with a note, so nobody has to wonder where the line came from.
+    """
+    path = path or env_file_path()
+    if path is None:
+        return None
+
+    pattern = re.compile(rf"^(\s*(?:export\s+)?{re.escape(name)}\s*=).*$")
+    try:
+        # newline="" on both sides, or Python translates line endings on
+        # read and writes the whole file back in its own style -- rewriting
+        # every line of a file we were asked to change one line of.
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            original = handle.read()
+        lines = original.splitlines(keepends=True)
+        ending = "\n" if not original or original.endswith("\n") else ""
+
+        target = None
+        for index, line in enumerate(lines):
+            if pattern.match(line):
+                target = index
+        if target is None:
+            if ending:
+                lines.append(f"\n# Set by the relay, which was told to use this.\n")
+            else:
+                lines.append(f"\n\n# Set by the relay, which was told to use this.\n")
+            lines.append(f"{name}={value}\n")
+        else:
+            keep = pattern.match(lines[target]).group(1)
+            # Take the line's own ending, so a file written on Windows does
+            # not come back with one line in a different style to the rest.
+            for candidate in ("\r\n", "\n"):
+                if lines[target].endswith(candidate):
+                    suffix = candidate
+                    break
+            else:
+                suffix = ending
+            lines[target] = f"{keep}{value}{suffix}"
+
+        # Same directory, so the replace is atomic and lands on the same
+        # filesystem; same mode, because this file holds the bot token and a
+        # fresh temp file's permissions are not the ones it had.
+        fd, temp = tempfile.mkstemp(dir=str(path.parent), prefix=".env.", suffix=".tmp")
+        try:
+            os.fchmod(fd, path.stat().st_mode & 0o7777)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write("".join(lines))
+            os.replace(temp, path)
+        except BaseException:
+            os.unlink(temp)
+            raise
+    except OSError as exc:
+        log.warning("Could not save %s to %s (%s); it applies to this run only",
+                    name, path, exc)
+        return None
+    return path
 
 
 DIRECTIONS = {"both", "mesh_to_tg", "tg_to_mesh"}

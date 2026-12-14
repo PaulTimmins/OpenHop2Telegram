@@ -13,7 +13,7 @@ from meshcore import MeshCore, EventType
 from . import grouptext
 from . import mcoimg
 from . import reactions
-from .config import NODE_TYPES, Config
+from .config import NODE_TYPES, Config, persist_setting
 from .commands import CommandRouter, published_commands
 from .coordination import Coordinator
 from .msglog import MessageLog
@@ -210,7 +210,11 @@ class Bridge:
     async def run(self) -> None:
         cfg = self._cfg
 
-        self._tg = TelegramClient(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        self._tg = TelegramClient(
+            cfg.telegram_bot_token,
+            cfg.telegram_chat_id,
+            on_chat_migrated=self._save_chat_id,
+        )
         me = await self._tg.get_me()
         log.info("Telegram connected as @%s", me.get("username", "?"))
 
@@ -1066,6 +1070,26 @@ class Bridge:
                 log.warning("Mesh send error on reaction: %s", result.payload)
         except Exception as exc:  # noqa: BLE001 - a lost reaction is cosmetic
             log.warning("Failed to send reaction to mesh: %s", exc)
+
+    def _save_chat_id(self, chat_id: str) -> None:
+        """Keep a migrated chat id across restarts.
+
+        A group turns into a supergroup once and keeps the new id forever, so
+        writing it down is the difference between one surprised restart and
+        every restart after it failing the same way.
+
+        The config object is deliberately left alone: it is frozen, and the
+        client is the only thing that reads the id after startup anyway.
+        """
+        written = persist_setting("TELEGRAM_CHAT_ID", chat_id)
+        if written is None:
+            log.warning(
+                "Using chat id %s for this run, but there was no .env to save "
+                "it in -- set TELEGRAM_CHAT_ID=%s wherever this is configured",
+                chat_id, chat_id,
+            )
+        else:
+            log.info("Saved the new chat id to %s", written)
 
     async def _on_channel_data(self, event) -> None:
         """Binary channel app data: the route drawing apps actually use.
