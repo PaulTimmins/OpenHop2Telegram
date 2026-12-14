@@ -1065,8 +1065,8 @@ relay never falls back to posting the basE91.
 
 Every client agrees that a message is a picture only when the *whole* message
 is the payload — a tag in front of it, like `MC@Alice: im3:...`, makes it
-text again. That is why the drawing apps send channel pictures as binary app
-data rather than text.
+text again. That is why the drawing apps prefer the binary route on a channel
+(see below); the text form is for clients that can't send app data.
 
 MeshCore group text carries the sender's name in the body, so a strict reading
 would mean pixel art never renders on a channel at all. This relay therefore
@@ -1074,9 +1074,29 @@ takes one `Name: ` off the front before deciding, and puts the name on the
 caption. It only ever reads these and never puts one back on the air, so
 nothing downstream can be confused by it.
 
-Binary channel pictures — what MeshCore One's Pixel Paint sends — are a
-separate transport the relay does not subscribe to, so those don't arrive at
-all yet.
+### Both transports
+
+Pictures travel two ways, and both are handled.
+
+The text form above is the fallback. The route the drawing apps actually use —
+Pixel Paint among them — is **binary channel app data**, type `0x0120`, which
+costs about a third less airtime because it skips basE91 entirely. The wrapper
+differs; the picture inside is identical, and so is the decoder.
+
+The binary form also carries the sender's name as a real field rather than as
+a prefix glued to the text, so on that route the name in the caption is the
+one the sending client meant, with none of the guessing above.
+
+Two things have to be true for it to arrive:
+
+- the node's **companion firmware must be v1.15.0 or newer** — older builds
+  never emit the frame;
+- the installed `meshcore` library must know the event. If it doesn't, the
+  relay says so once at startup and carries on with the text route.
+
+`0x0120` is a namespace, not a format: other MCO Advanced apps use it too.
+Anything whose subtype isn't a picture is ignored without comment, since it
+isn't the relay's to complain about.
 
 ## Reactions
 

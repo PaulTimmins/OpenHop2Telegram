@@ -362,6 +362,21 @@ class Bridge:
         ):
             self._mesh.subscribe(EventType.CHANNEL_MSG_RECV, self._on_mesh_message)
 
+        # Pictures travel as channel app data, not as text, whenever the
+        # sending client can manage it -- basE91 costs a third more airtime.
+        # The event is companion firmware v1.15.0 and up, and only exists in
+        # newer meshcore releases, so both are checked rather than assumed:
+        # an AttributeError here would take the whole relay down at startup.
+        if cfg.relay_mesh_to_tg and cfg.render_pixel_art:
+            channel_data = getattr(EventType, "CHANNEL_DATA_RECV", None)
+            if channel_data is None:
+                log.info(
+                    "This meshcore build has no channel-data event; pictures "
+                    "sent as binary app data won't be seen (text im3: still is)"
+                )
+            else:
+                self._mesh.subscribe(channel_data, self._on_channel_data)
+
         if cfg.notify_new_nodes:
             # Only seed once per process: on later reconnects the store is
             # already populated, and re-seeding would hide nodes that appeared
@@ -1051,6 +1066,58 @@ class Bridge:
                 log.warning("Mesh send error on reaction: %s", result.payload)
         except Exception as exc:  # noqa: BLE001 - a lost reaction is cosmetic
             log.warning("Failed to send reaction to mesh: %s", exc)
+
+    async def _on_channel_data(self, event) -> None:
+        """Binary channel app data: the route drawing apps actually use.
+
+        Nothing here is text, so none of the message machinery applies -- no
+        echo check (we never send app data), no commands, no wardriving.
+        """
+        payload = event.payload or {}
+        idx = payload.get("channel_idx")
+        if idx != self._channel_idx:
+            return
+        if payload.get("data_type") != mcoimg.APP_DATA_TYPE:
+            log.debug("Channel app data of type %r, which isn't pictures",
+                      payload.get("data_type"))
+            return
+
+        raw = payload.get("payload") or ""
+        try:
+            data = bytes.fromhex(raw) if isinstance(raw, str) else bytes(raw)
+        except ValueError:
+            log.warning("Channel app data wasn't hex: %r", str(raw)[:40])
+            return
+
+        try:
+            who, app_payload = mcoimg.split_channel_payload(data)
+        except mcoimg.MCOImgError as exc:
+            log.warning("Malformed picture envelope (%s), %d bytes", exc, len(data))
+            return
+
+        # 0x0120 is a namespace, not a format. Another app's data is not a
+        # failure and must not be announced as one.
+        if not mcoimg.is_mcoimg(app_payload):
+            log.debug("Channel app data with subtype %s, not a picture",
+                      f"0x{app_payload[0]:02x}" if app_payload else "empty")
+            return
+
+        assert self._tg is not None
+        scale = self._cfg.pixel_art_scale or None
+        png, description = mcoimg.render_app_payload(app_payload, scale=scale)
+        caption = f"\U0001F3A8 {who}: {description}" if who else f"\U0001F3A8 {description}"
+
+        if png is None:
+            log.info("mesh -> tg: %s (binary)", description)
+            await self._tg.send_message(caption)
+            return
+
+        log.info("mesh -> tg: %s from %s, %d byte png (binary)",
+                 description, who or "?", len(png))
+        if hasattr(self._tg, "send_photo"):
+            await self._tg.send_photo(png, caption=caption, filename="pixelart.png")
+        else:
+            await self._tg.send_message(caption)
 
     async def _relay_pixel_art(self, text: str, sender: str) -> bool:
         """Send an MCOimg message as a picture. True when it was handled.

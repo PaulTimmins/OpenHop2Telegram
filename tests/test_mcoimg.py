@@ -241,6 +241,68 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         check("im4 payload is Unsupported", False, f"raised {type(exc).__name__}")
 
+    # --- the binary channel route ---------------------------------------
+    #
+    # The envelope is built here rather than captured, because the fixtures
+    # are app payloads: an envelope is a length, a name and one of those.
+
+    def leb128(value: int) -> bytes:
+        out = bytearray()
+        while True:
+            byte, value = value & 0x7F, value >> 7
+            out.append(byte | 0x80 if value else byte)
+            if not value:
+                return bytes(out)
+
+    envelope_ok = True
+    for fixture in fixtures:
+        app = base64.b64decode(fixture["appPayloadBase64"])
+        # An ASCII name, one needing multi-byte UTF-8, and one long enough to
+        # push the length varuint to two bytes.
+        for name in ("Alice", "", "\u03a9\u03bc\u03ad\u03b3\u03b1 \U0001f6f0", "x" * 200):
+            raw = name.encode()
+            got_name, got_app = mcoimg.split_channel_payload(leb128(len(raw)) + raw + app)
+            if got_app != app or got_name != (name or None):
+                envelope_ok = False
+                check(f"envelope round-trip {fixture['name']!r} as {name!r}", False)
+                break
+        if not envelope_ok:
+            break
+    check(f"envelope round-trips all {len(fixtures)} fixtures under four names",
+          envelope_ok)
+    check("a 200-byte name needs a two-byte length", len(leb128(200)) == 2)
+
+    for label, raw in (
+        ("an empty envelope", b""),
+        ("a name running past the end", leb128(10) + b"ab"),
+        ("an over-long length", b"\x80\x80\x80\x80\x80\x01"),
+    ):
+        try:
+            mcoimg.split_channel_payload(raw)
+            check(f"rejects {label}", False, "parsed without error")
+        except mcoimg.MCOImgError:
+            check(f"rejects {label}", True)
+
+    # 0x0120 is a namespace shared with other apps, so the subtype byte is
+    # what says a payload is a picture. Getting this wrong means announcing
+    # someone else's telemetry as a broken image.
+    check("v3 subtype is ours", mcoimg.is_mcoimg(bytes([mcoimg.SUBTYPE_VERSION_V3, 0])))
+    check("v4 subtype is ours", mcoimg.is_mcoimg(bytes([mcoimg.SUBTYPE_VERSION_V4, 0])))
+    check("another app's subtype is not", not mcoimg.is_mcoimg(b"\x42\x00"))
+    check("an empty payload is not", not mcoimg.is_mcoimg(b""))
+
+    png, description = mcoimg.render_app_payload(
+        base64.b64decode(fixtures[0]["appPayloadBase64"]))
+    check("render_app_payload draws a picture",
+          png is not None and png[:4] == b"\x89PNG", description)
+    png, description = mcoimg.render_app_payload(bytes([mcoimg.SUBTYPE_VERSION_V4, 0, 0]))
+    check("render_app_payload calls v4 a drawing",
+          png is None and "not rendered" in description, description)
+    png, description = mcoimg.render_app_payload(
+        bytes([mcoimg.SUBTYPE_VERSION_V3, 0xFF, 0xFF]))
+    check("render_app_payload calls junk undecodable",
+          png is None and "undecodable" in description, description)
+
     print(f"{passed} checks passed, {len(failed)} failed "
           f"(over {len(fixtures)} upstream fixtures)")
     for failure in failed:

@@ -1941,3 +1941,77 @@ def render(
     except MCOImgError as exc:
         return None, f"{payload.label} image, undecodable ({exc})"
     return image.to_png(scale=scale), f"{image.width}x{image.height} pixel art"
+
+
+# --- The binary channel route -------------------------------------------
+#
+# Drawing apps send pictures as channel app data rather than as text, because
+# basE91 costs a third more airtime and a channel has little to spare. Same
+# image, same decoder; only the wrapper differs.
+
+APP_DATA_TYPE = 0x0120  # the MCO Advanced channel app data namespace
+
+
+def _read_leb128(data: bytes, offset: int = 0) -> tuple[int, int]:
+    """Unsigned LEB128 at `offset`, returning (value, offset just past it).
+
+    This is the envelope's own integer format and has nothing to do with the
+    bit-packed integers inside the image body; they are read by a different
+    reader and must not be swapped. The reference decoder stops at five
+    bytes, so this does too.
+    """
+    value = 0
+    for index in range(5):
+        if offset + index >= len(data):
+            raise InvalidPayload("Truncated length in the channel envelope")
+        byte = data[offset + index]
+        value |= (byte & 0x7F) << (7 * index)
+        if not byte & 0x80:
+            return value, offset + index + 1
+    raise InvalidPayload("Over-long length in the channel envelope")
+
+
+def split_channel_payload(data: bytes) -> tuple[Optional[str], bytes]:
+    """Split a 0x0120 app payload into (sender name, payload under it).
+
+    The envelope is `senderNameLen(LEB128) | senderName(UTF-8) | app payload`,
+    and what remains is byte for byte what the text route carries once basE91
+    has been undone -- so everything past this point is shared with `im3:`.
+
+    Unlike the text route the name here is a real field, not something parsed
+    out of the message, so it can be trusted as far as the sender is.
+    """
+    name_len, offset = _read_leb128(data)
+    end = offset + name_len
+    if end > len(data):
+        raise InvalidPayload("Sender name runs past the end of the envelope")
+    # "replace" rather than "strict": a mangled name should cost us the name,
+    # not the picture.
+    name = data[offset:end].decode("utf-8", "replace").strip() or None
+    return name, data[end:]
+
+
+def is_mcoimg(app_payload: bytes) -> bool:
+    """Is this app payload a picture, rather than another app's data?
+
+    0x0120 is a namespace shared with whatever else MCO Advanced carries, so
+    the subtype byte is the only thing that says a payload is ours. Anything
+    else belongs to someone else and is not ours to complain about.
+    """
+    return bool(app_payload) and app_payload[0] in (
+        SUBTYPE_VERSION_V3,
+        SUBTYPE_VERSION_V4,
+    )
+
+
+def render_app_payload(
+    app_payload: bytes, *, scale: Optional[int] = None
+) -> tuple[Optional[bytes], str]:
+    """`render`, for a payload that arrived over the binary route."""
+    try:
+        image = decode_app_payload(app_payload)
+    except Unsupported:
+        return None, f"im4 drawing ({len(app_payload)} bytes, not rendered)"
+    except MCOImgError as exc:
+        return None, f"im3 image, undecodable ({exc})"
+    return image.to_png(scale=scale), f"{image.width}x{image.height} pixel art"
