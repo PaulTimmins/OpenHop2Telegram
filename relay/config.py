@@ -81,6 +81,21 @@ def _parse_bool(value: str, default: bool) -> bool:
     return value in ("1", "true", "yes", "on")
 
 
+def _parse_reaction_format(raw: str) -> str:
+    """Which reaction wire format to transmit.
+
+    There is no single one: "ours" is what MCO Advanced sends, "mc1" what
+    MeshCore One sends, and both are read whichever is chosen. Reading is free;
+    only the choice of what to put on the air has to be made.
+    """
+    choice = raw.strip().lower() or "ours"
+    if choice not in ("ours", "mc1"):
+        raise ValueError(
+            f"REACTION_FORMAT must be 'ours' or 'mc1', not {raw!r}"
+        )
+    return choice
+
+
 def _parse_node_types(raw: str) -> frozenset[str]:
     """Parse NOTIFY_NODE_TYPES into a set of contact type codes."""
     raw = raw.strip()
@@ -139,6 +154,11 @@ class Config:
     wardriving_create_channel: bool
     render_pixel_art: bool
     pixel_art_scale: int
+    reactions_enabled: bool
+    reactions_to_mesh: bool
+    reaction_format: str
+    message_log_file: str
+    message_log_limit: int
     reconnect_min_delay: float
     reconnect_max_delay: float
     healthcheck_interval: float
@@ -261,6 +281,13 @@ class Config:
             # 0 picks a whole-number upscale from the image's own size. Pixel
             # art is small enough that sending it at 1:1 is unreadable.
             pixel_art_scale=max(0, int(os.getenv("PIXEL_ART_SCALE", "0"))),
+            reactions_enabled=_parse_bool(os.getenv("REACTIONS_ENABLED", ""), True),
+            # Costs airtime, and needs the bot to be an admin of the chat
+            # before Telegram will report reactions to it at all.
+            reactions_to_mesh=_parse_bool(os.getenv("REACTIONS_TO_MESH", ""), True),
+            reaction_format=_parse_reaction_format(os.getenv("REACTION_FORMAT", "")),
+            message_log_file=os.getenv("MESSAGE_LOG_FILE", "relayed.json").strip(),
+            message_log_limit=max(1, int(os.getenv("MESSAGE_LOG_LIMIT", "300"))),
             reconnect_min_delay=float(os.getenv("RECONNECT_MIN_DELAY", "5")),
             reconnect_max_delay=float(os.getenv("RECONNECT_MAX_DELAY", "300")),
             healthcheck_interval=float(os.getenv("HEALTHCHECK_INTERVAL", "45")),

@@ -87,15 +87,20 @@ class TelegramClient:
             log.warning("Could not register commands (%s); typing them still works", exc)
             return False
 
-    async def send_message(self, text: str) -> None:
-        """Send text, splitting it across messages if it exceeds the limit."""
+    async def send_message(self, text: str) -> Optional[int]:
+        """Send text, splitting it across messages if it exceeds the limit.
+
+        Returns the id of the first message, which is the one a reaction would
+        land on, or None if nothing was sent.
+        """
         parts = split_message(text)
         if len(parts) > 1:
             log.debug("Splitting a %d character message into %d parts",
                       len(text), len(parts))
+        first_id: Optional[int] = None
         for part in parts:
             try:
-                await self._call(
+                sent = await self._call(
                     "sendMessage",
                     json={
                         "chat_id": self._chat_id,
@@ -103,8 +108,37 @@ class TelegramClient:
                         "disable_web_page_preview": True,
                     },
                 )
+                if first_id is None and isinstance(sent, dict):
+                    first_id = sent.get("message_id")
             except Exception as exc:  # noqa: BLE001 - one failure must not lose the rest
                 log.warning("Failed to send message to Telegram: %s", exc)
+        return first_id
+
+    async def set_message_reaction(
+        self, message_id: int, emoji: Optional[str], *, big: bool = False
+    ) -> bool:
+        """Put one reaction on a message, or clear ours by passing None.
+
+        Telegram allows a bot a single reaction per message, from its own fixed
+        list of emoji, so this is a replacement rather than an addition. It
+        needs no admin rights -- reading other people's reactions does.
+        """
+        reaction = [] if emoji is None else [{"type": "emoji", "emoji": emoji}]
+        try:
+            await self._call(
+                "setMessageReaction",
+                json={
+                    "chat_id": self._chat_id,
+                    "message_id": message_id,
+                    "reaction": reaction,
+                    "is_big": big,
+                },
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 - a missing reaction is cosmetic
+            log.warning("Could not set reaction %s on message %s: %s",
+                        emoji, message_id, exc)
+            return False
 
     async def send_location(self, latitude: float, longitude: float) -> None:
         """Drop a map pin. Telegram renders this as an interactive map."""
@@ -156,12 +190,23 @@ class TelegramClient:
         if overflow:
             await self.send_message(overflow)
 
-    async def poll_messages(self) -> AsyncIterator[dict]:
-        """Yield incoming message objects for the configured chat, forever.
+    async def poll_updates(
+        self, *, reactions: bool = False
+    ) -> AsyncIterator[tuple[str, dict]]:
+        """Yield ("message", msg) and ("reaction", upd) for the chat, forever.
 
-        Uses getUpdates long polling. Only text messages from the configured
-        chat are yielded; the bot's own outgoing messages never appear here.
+        Uses getUpdates long polling, so there can only be one of these at a
+        time per bot. Only text messages from the configured chat are yielded;
+        the bot's own outgoing messages never appear here.
+
+        Reaction updates have to be asked for by name -- Telegram leaves
+        message_reaction out of the default set -- and only arrive at all if
+        the bot is an administrator of the chat. Reactions the bot itself sets
+        are never reported back, which is what stops a bridged reaction from
+        echoing round the loop.
         """
+        wanted = ["message", "message_reaction"] if reactions else ["message"]
+
         # Skip the backlog: prime the offset to "now" so we don't replay
         # messages that arrived while the relay was offline.
         await self._prime_offset()
@@ -173,7 +218,7 @@ class TelegramClient:
                     json={
                         "offset": self._offset,
                         "timeout": self._poll_timeout,
-                        "allowed_updates": ["message"],
+                        "allowed_updates": wanted,
                     },
                 )
             except httpx.TimeoutException:
@@ -185,12 +230,27 @@ class TelegramClient:
 
             for update in result:
                 self._offset = update["update_id"] + 1
+
                 message = update.get("message")
-                if not message or "text" not in message:
+                if message is not None:
+                    if "text" not in message:
+                        continue
+                    if str(message.get("chat", {}).get("id")) != self._chat_id:
+                        continue
+                    yield "message", message
                     continue
-                if str(message.get("chat", {}).get("id")) != self._chat_id:
-                    continue
-                yield message
+
+                reaction = update.get("message_reaction")
+                if reaction is not None:
+                    if str(reaction.get("chat", {}).get("id")) != self._chat_id:
+                        continue
+                    yield "reaction", reaction
+
+    async def poll_messages(self) -> AsyncIterator[dict]:
+        """Just the messages, for callers that have no use for reactions."""
+        async for kind, payload in self.poll_updates():
+            if kind == "message":
+                yield payload
 
     async def _prime_offset(self) -> None:
         try:

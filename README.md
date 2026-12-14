@@ -1078,6 +1078,72 @@ Binary channel pictures — what MeshCore One's Pixel Paint sends — are a
 separate transport the relay does not subscribe to, so those don't arrive at
 all yet.
 
+## Reactions
+
+Emoji reactions cross the bridge in both directions. React to a relayed
+message in Telegram and the reaction goes out over the mesh; react on the mesh
+and it lands on the Telegram copy as a native Telegram reaction, not as a line
+of chat.
+
+```
+📡 a3f9c1: heard you loud and clear      👍 1
+```
+
+### What has to be true for it to work
+
+**For Telegram → mesh, the bot must be an administrator of the chat.** That is
+Telegram's rule, not this relay's: `message_reaction` updates are only
+delivered to admin bots, and they have to be asked for by name. Without admin
+rights the other direction still works and this one is simply silent. Promote
+the bot in the group's settings if you want it.
+
+Only reactions on messages that *came from the mesh* go anywhere. The relay's
+own output — status lines, alerts, command replies — has no mesh message
+behind it to point at, so reacting to one does nothing.
+
+Reactions also cost airtime. `REACTIONS_TO_MESH=false` keeps the reading
+direction and stops the sending one.
+
+### How a reaction finds its message
+
+The mesh has no message ids. A reaction identifies its target by hashing what
+that message *was* — its sender timestamp, its author and its text — and every
+node that heard the original can compute the same hash. So the relay has to
+remember what it carried: `MESSAGE_LOG_FILE` (300 messages by default) is that
+memory, and a reaction to something older than it is logged and dropped.
+
+Two formats are in use and both are read whichever you send:
+
+| Client | On the wire |
+|---|---|
+| MCO Advanced | `r:1a2b:00` — 16-bit hash, index into a fixed 184-emoji list |
+| MeshCore One | `@[Alice]👍\n3jm4vzty` — emoji literally, Crockford base32 hash |
+
+`REACTION_FORMAT` picks which one goes out. There is no universal choice; it
+depends on what your neighbours run.
+
+### The rough edges
+
+They are worth knowing before you turn it on, because none of them are fixable
+from here:
+
+- **Telegram allows a bot one reaction per message, as the bot.** Several
+  people reacting on the mesh means the last one wins, and all of them show as
+  the bot's reaction rather than theirs.
+- **Telegram accepts 73 emoji as reactions; the mesh list has 184.** The 36
+  that overlap become real reactions. Everything else — including 😂, which is
+  not on Telegram's list — is posted as a line instead:
+
+  ```
+  😂 Carol → "heard you loud and clear"
+  ```
+
+- **A reaction sent from Telegram goes out under the node's own name**, not
+  the Telegram user's. The wire formats have no field for who reacted; the
+  sending node is the only attribution there is.
+- **Clearing a reaction in Telegram sends nothing.** Neither format can say
+  "never mind".
+
 ## New node / repeater alerts
 
 When a node the relay hasn't seen before starts advertising, it posts a line to

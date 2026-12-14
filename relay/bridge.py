@@ -12,9 +12,11 @@ from meshcore import MeshCore, EventType
 
 from . import grouptext
 from . import mcoimg
+from . import reactions
 from .config import NODE_TYPES, Config
 from .commands import CommandRouter, published_commands
 from .coordination import Coordinator
+from .msglog import MessageLog
 from .nodes import SeenNodes, describe, type_code
 from .proptest import ProbeLog, format_probe, parse_probe
 from .provisioning import ensure_device_clock
@@ -89,6 +91,38 @@ def _split_words(text: str, limit: int, measure=len) -> list[str]:
     return chunks
 
 
+def _author_of(text: str) -> Optional[str]:
+    """The name MeshCore group text carries in front of the body.
+
+    The reaction hashes are computed over the author and the body separately,
+    so this has to come back off before either side is hashed. Bounded the
+    same way the pixel-art and reaction parsers bound it.
+    """
+    head, separator, _ = text.partition(":")
+    if not separator:
+        return None
+    name = head.strip()
+    if not name or len(name) > 63:
+        return None
+    return name
+
+
+def _first_emoji(reaction_list) -> Optional[str]:
+    """The first plain emoji in a Telegram reaction list.
+
+    Custom and paid reactions carry an id rather than a character and have no
+    equivalent on the mesh, so they are skipped rather than guessed at.
+    """
+    if not isinstance(reaction_list, list):
+        return None
+    for item in reaction_list:
+        if isinstance(item, dict) and item.get("type") == "emoji":
+            emoji = item.get("emoji")
+            if isinstance(emoji, str) and emoji:
+                return emoji
+    return None
+
+
 class Bridge:
     def __init__(self, config: Config):
         self._cfg = config
@@ -138,6 +172,12 @@ class Bridge:
         self._own_probes_seen = 0
         self._probe_task: Optional[asyncio.Task] = None
         self._wardrivers = WardriverLog(config.wardriving_log_file)
+        # What was relayed recently, so a reaction -- which names its target by
+        # hashing the target's own timestamp, author and text -- can find it.
+        self._msglog = MessageLog(
+            config.message_log_file, limit=config.message_log_limit
+        )
+        self._msglog_loaded = False
         self._wardriving_re = (
             re.compile(config.wardriving_pattern)
             if config.wardriving_pattern
@@ -872,12 +912,145 @@ class Bridge:
 
         sender = self._format_sender(payload)
 
+        if self._cfg.reactions_enabled and await self._apply_mesh_reaction(text):
+            return
+
         if self._cfg.render_pixel_art and await self._relay_pixel_art(text, sender):
             return
 
         log.info("mesh -> tg: %s%s", f"{sender}: " if sender else "", text)
         assert self._tg is not None
-        await self._tg.send_message(f"\U0001F4E1 {sender}: {text}" if sender else f"\U0001F4E1 {text}")
+        message_id = await self._tg.send_message(
+            f"\U0001F4E1 {sender}: {text}" if sender else f"\U0001F4E1 {text}"
+        )
+        if message_id is not None and self._cfg.reactions_enabled:
+            self._remember_relayed(message_id, payload, text)
+
+    # --- reactions --------------------------------------------------------
+
+    def _ensure_msglog(self) -> MessageLog:
+        """Load the relayed-message store once, on first use."""
+        if not self._msglog_loaded:
+            self._msglog.load()
+            self._msglog_loaded = True
+        return self._msglog
+
+    def _remember_relayed(self, message_id: int, payload: dict, text: str) -> None:
+        """Pair a mesh message with the Telegram copy it just became.
+
+        The sender timestamp is the one every node agrees on -- the MeshCore
+        One guide is explicit that the local receive time must not be used, or
+        no two nodes compute the same hash.
+        """
+        timestamp = payload.get("sender_timestamp")
+        if not isinstance(timestamp, int):
+            log.debug("No sender timestamp on %r; reactions can't target it", text[:40])
+            return
+        self._ensure_msglog().record(
+            tg_message_id=message_id,
+            timestamp=timestamp,
+            text=text,
+            author=_author_of(text),
+        )
+
+    async def _apply_mesh_reaction(self, text: str) -> bool:
+        """Put a reaction from the mesh onto the Telegram copy. True if handled.
+
+        Handled either way once it parses: a reaction is machinery, not
+        conversation, so relaying the raw "r:1a2b:00" to the chat would be
+        noise whether or not its target is still known.
+        """
+        reaction = reactions.parse(text)
+        if reaction is None:
+            return False
+
+        assert self._tg is not None
+        store = self._ensure_msglog()
+        target = store.find_target(reaction.target)
+        if target is None:
+            log.info("Reaction %s from %s has no target we still remember (%s)",
+                     reaction.emoji, reaction.sender or "?", reaction.target)
+            return True
+
+        if store.already_applied(reaction.target, reaction.sender, reaction.emoji):
+            log.debug("Already applied %s from %s", reaction.emoji, reaction.sender)
+            return True
+        store.mark_applied(reaction.target, reaction.sender, reaction.emoji)
+
+        who = reaction.sender or "someone"
+        telegram_emoji = reactions.to_telegram(reaction.emoji)
+        if telegram_emoji is not None:
+            log.info("mesh -> tg: %s reacted %s to message %s",
+                     who, reaction.emoji, target.tg_message_id)
+            if await self._tg.set_message_reaction(target.tg_message_id, telegram_emoji):
+                return True
+
+        # Telegram takes 73 emoji as reactions and the mesh list has 184, so
+        # plenty of perfectly ordinary ones -- the laughing face included --
+        # can only be said in words.
+        quoted = target.body.strip()
+        if len(quoted) > 40:
+            quoted = quoted[:39].rstrip() + "\u2026"
+        log.info("mesh -> tg: %s reacted %s (no Telegram equivalent)", who, reaction.emoji)
+        await self._tg.send_message(f"{reaction.emoji} {who} \u2192 \u201c{quoted}\u201d")
+        return True
+
+    async def _send_reaction_to_mesh(self, update: dict) -> None:
+        """Carry a Telegram reaction back to the mesh.
+
+        Only reactions on messages that came *from* the mesh can go anywhere:
+        those are the ones whose timestamp, author and text every node agrees
+        on. A reaction on the relay's own output has nothing to hash.
+        """
+        if not self._cfg.reactions_to_mesh:
+            return
+        message_id = update.get("message_id")
+        if not isinstance(message_id, int):
+            return
+
+        target = self._ensure_msglog().find_telegram(message_id)
+        if target is None:
+            log.debug("Reaction on Telegram message %s, which didn't come from the "
+                      "mesh (or is older than the log)", message_id)
+            return
+
+        emoji = _first_emoji(update.get("new_reaction"))
+        if emoji is None:
+            # An empty new_reaction is someone taking theirs back. The mesh
+            # formats have no way to say that, so it simply isn't carried.
+            log.debug("Reaction cleared on %s; nothing to send", message_id)
+            return
+
+        mesh_emoji = reactions.from_telegram(emoji)
+        if mesh_emoji is None:
+            log.info("Telegram reaction %s has no place in the mesh emoji list", emoji)
+            return
+
+        body = reactions.encode(
+            mesh_emoji,
+            timestamp=target.timestamp,
+            author=target.author,
+            text=target.body,
+            fmt=self._cfg.reaction_format,
+        )
+        if body is None:
+            log.info("Cannot encode %s as a %s reaction", mesh_emoji, self._cfg.reaction_format)
+            return
+
+        mesh = self._mesh
+        if mesh is None:
+            log.warning("Dropping reaction %s; mesh node is offline", mesh_emoji)
+            return
+
+        who = (update.get("user") or {}).get("first_name") or "someone"
+        log.info("tg -> mesh: %s reacted %s to %r", who, mesh_emoji, target.body[:30])
+        try:
+            async with self._send_lock:
+                result = await mesh.commands.send_chan_msg(self._channel_idx, body)
+            if getattr(result, "type", None) == EventType.ERROR:
+                log.warning("Mesh send error on reaction: %s", result.payload)
+        except Exception as exc:  # noqa: BLE001 - a lost reaction is cosmetic
+            log.warning("Failed to send reaction to mesh: %s", exc)
 
     async def _relay_pixel_art(self, text: str, sender: str) -> bool:
         """Send an MCOimg message as a picture. True when it was handled.
@@ -1182,7 +1355,13 @@ class Bridge:
 
     async def _telegram_loop(self) -> None:
         assert self._tg is not None
-        async for message in self._tg.poll_messages():
+        want_reactions = self._cfg.reactions_enabled and self._cfg.reactions_to_mesh
+        async for kind, update in self._tg.poll_updates(reactions=want_reactions):
+            if kind == "reaction":
+                await self._send_reaction_to_mesh(update)
+                continue
+
+            message = update
             text = (message.get("text") or "").strip()
             if not text:
                 continue
