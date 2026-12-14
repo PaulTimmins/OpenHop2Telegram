@@ -35,13 +35,21 @@ _COORD_RE = re.compile(
     r"\s*[)\]]?\s*$"
 )
 
-# The MeshMapper format seen in the wild:
+# The mapper formats seen in the wild:
 #   "Mobile MESHCORE Celsius100: MM:fJnLLO4CAQ:42.52127,-83.09792"
-#   "<name>: MM:<wire tag>[:<lat>,<lon>]"
+#   "Innovatex: MS:ial32tsdta"
+#   "<name>: <app>:<wire tag>[:<lat>,<lon>]"
 # The wire tag is regenerated for every ping, so it identifies the transmission
-# rather than the operator — the name is the part that stays put.
-_MESHMAPPER_RE = re.compile(
-    r"^(?P<name>.+?)\s*:\s*MM:(?P<ident>[A-Za-z0-9+/=_-]+)"
+# rather than the operator — the name is the part that stays put. Keying on
+# anything that includes the tag makes every single ping look like a wardriver
+# never heard before, which is a notification per transmission.
+#
+# The app prefix varies (MM for MeshMapper, MS, and presumably others), so
+# match its *shape* rather than one spelling. Pinning this to MM: is precisely
+# how MS: traffic ended up falling through to the generic branch below, which
+# has no idea the trailing token is disposable.
+_MAPPER_RE = re.compile(
+    r"^(?P<name>.+?)\s*:\s*(?P<app>[A-Z]{2,4}):(?P<ident>[A-Za-z0-9+/=_-]+)"
     r"(?::\s*(?P<lat>[-+]?\d{1,3}\.\d+)\s*,\s*(?P<lon>[-+]?\d{1,3}\.\d+))?\s*$"
 )
 
@@ -100,7 +108,7 @@ def parse_sighting(text: str, pattern: Optional[re.Pattern] = None) -> Optional[
             return None
         return Sighting(name or ident, ident or name, lat, lon, raw)
 
-    mm = _MESHMAPPER_RE.match(raw)
+    mm = _MAPPER_RE.match(raw)
     if mm:
         lat, lon = _floats(mm.group("lat"), mm.group("lon"))
         if lat is None or lon is None or not _valid_position(lat, lon):

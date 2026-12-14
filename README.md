@@ -981,11 +981,12 @@ Channel messages carry **no sender public key** — unlike direct messages, the
 payload is just the channel index, text and timing — so the sender has to be
 identified from the text itself.
 
-MeshMapper's format is recognised natively:
+The mapper apps' format is recognised natively:
 
 ```
 Mobile MESHCORE Celsius100: MM:fJnLLO4CAQ:42.52127,-83.09792
-<name>: MM:<wire tag>[:<lat>,<lon>]
+Innovatex: MS:ial32tsdta
+<name>: <app>:<wire tag>[:<lat>,<lon>]
 ```
 
 **The wire tag changes on every transmission** — it identifies the ping, not the
@@ -993,6 +994,13 @@ operator — so the *name* is what alerts are keyed on. Keying on the tag would
 make every ping look like a wardriver you'd never heard, which is the one
 mistake that turns an hourly alert into one every few minutes. The tag is still
 shown, since it's useful for matching an alert to a specific ping.
+
+The two-to-four-letter app prefix is matched by **shape**, not by a list —
+`MM` (MeshMapper), `MS`, and anything else of that form. This used to be
+pinned to `MM:` literally, which meant `MS:` traffic fell through to the
+fallback parser below, where the disposable tag became part of the identity
+and every single ping alerted. If a new mapper shows up with a different
+shape, that's what `WARDRIVING_PATTERN` is for.
 
 For anything that isn't that format, the fallback parser is deliberately loose — it reads a trailing `lat lon` pair
 as a position (rejecting out-of-range values rather than guessing at ordering)
