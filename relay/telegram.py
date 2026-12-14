@@ -53,6 +53,34 @@ def split_message(text: str, limit: int = MAX_TEXT) -> list[str]:
     return parts
 
 
+class TelegramError(RuntimeError):
+    """A Bot API call that failed, carrying Telegram's own explanation.
+
+    Telegram answers every failure with a `description` saying exactly what
+    was wrong -- "chat not found", "message text is empty", "not enough
+    rights" -- which is worth far more than the status code on its own.
+    """
+
+    def __init__(self, method: str, status: int, data: dict) -> None:
+        self.method = method
+        self.status = status
+        self.description = str(data.get("description") or "no description")
+        self.parameters = data.get("parameters") or {}
+        message = f"{method} failed ({status}): {self.description}"
+
+        # A basic group becomes a supergroup the moment it needs a feature
+        # only supergroups have -- which promoting a bot to admin can trigger.
+        # The id changes, every later call fails, and the reply to the first
+        # failure is the only place the new one is ever handed to you.
+        migrated = self.parameters.get("migrate_to_chat_id")
+        if migrated is not None:
+            message += (
+                f" -- the group became a supergroup and its id is now "
+                f"{migrated}; put that in TELEGRAM_CHAT_ID"
+            )
+        super().__init__(message)
+
+
 class TelegramClient:
     """Just enough of the Bot API: send a message, and long-poll for updates."""
 
@@ -178,10 +206,12 @@ class TelegramClient:
                 data={"chat_id": self._chat_id, "caption": attached},
                 files={"photo": (filename, image, "image/png")},
             )
-            resp.raise_for_status()
-            data = resp.json()
-            if not data.get("ok"):
-                raise RuntimeError(data)
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+            if resp.is_error or not data.get("ok"):
+                raise TelegramError("sendPhoto", resp.status_code, data)
         except Exception as exc:  # noqa: BLE001
             log.warning("Photo upload failed (%s); sending text instead", exc)
             await self.send_message(caption)
@@ -261,9 +291,18 @@ class TelegramClient:
             log.debug("Could not prime Telegram offset: %s", exc)
 
     async def _call(self, method: str, *, json: Optional[dict] = None):
+        """Call a Bot API method, raising TelegramError with what it said.
+
+        Deliberately not raise_for_status(): that reports the status line and
+        throws the body away, and the body is the only part that says *why*.
+        It also puts the URL in the message, which on this API means the bot
+        token ends up in the journal.
+        """
         resp = await self._client.post(f"{self._base}/{method}", json=json or {})
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("ok"):
-            raise RuntimeError(f"Telegram API error on {method}: {data}")
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if resp.is_error or not data.get("ok"):
+            raise TelegramError(method, resp.status_code, data)
         return data["result"]
