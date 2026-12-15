@@ -1323,6 +1323,24 @@ takes one `Name: ` off the front before deciding, and puts the name on the
 caption. It only ever reads these and never puts one back on the air, so
 nothing downstream can be confused by it.
 
+### The two text forms are framed differently
+
+Worth knowing if you ever hand-decode one. `im3:` and `im4:` both carry
+basE91, but not of the same thing:
+
+| Form | basE91 of |
+| --- | --- |
+| `im3:…` | the whole app payload — subtype byte, then the body |
+| `im4:…` | the bare body, starting at the nonce, **no subtype byte** |
+| binary channel data | the app payload, subtype byte included, for both versions |
+
+Getting this wrong does not raise an error. Every bit shifts by eight and
+the result decodes as *something* — a damaged-looking drawing, or a plausible
+one that is wrong. This relay read `im4:` the v3 way at first and reported
+real traffic as corrupt; the fix is checked by replaying every generated
+vector through the text form and confirming both routes produce the same
+image, and that a wrongly framed payload fails rather than decoding quietly.
+
 ### Both transports
 
 Pictures travel two ways, and both are handled.

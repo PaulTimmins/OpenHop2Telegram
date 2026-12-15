@@ -161,6 +161,99 @@ def check_decoder(vectors: list[dict]) -> None:
     check(f"all {expected_rejects} bad payloads fail the same way",
           rejected == expected_rejects, f"{rejected} did")
 
+    check_text_route(vectors)
+
+
+def check_text_route(vectors: list[dict]) -> None:
+    """The `im4:` text form carries the bare body, with no subtype byte.
+
+    This is where v3 and v4 differ, and getting it wrong does not raise --
+    it shifts every bit by eight and decodes something else, or nearly does.
+    A real drawing off the air was decoding as a damaged one until this was
+    fixed, so it is checked against the reference's own bodies here.
+
+    The reference settles it: v3's `textFromBody` wraps the body in
+    `appPayloadWithoutSender` first, and v4's encodes `body` directly.
+    """
+    mcoimg = sys.modules["relay.mcoimg"]
+    mcoimg_v4 = sys.modules["relay.mcoimg_v4"]
+
+    drawn = 0
+    for vector in vectors:
+        if vector["kind"] != "decode" or "body" not in vector:
+            continue
+        body = bytes.fromhex(vector["body"])
+        text = mcoimg.TEXT_PREFIX_V4 + _base91_encode(body)
+
+        payload = mcoimg.classify(text)
+        if payload is None or payload.version != 4:
+            check(f"classifies {vector['name']}", False, "not seen as im4")
+            continue
+
+        png, description = mcoimg.render(payload)
+        if png is None:
+            check(f"draws {vector['name']} from text", False, description)
+            continue
+
+        # The same bytes over the binary route must give the same picture.
+        binary, _ = mcoimg.render_app_payload(
+            bytes([mcoimg.SUBTYPE_VERSION_V4]) + body)
+        if binary != png:
+            check(f"both routes agree on {vector['name']}", False,
+                  "text and binary produced different images")
+            continue
+
+        expected = mcoimg_v4.decode_body(body)
+        if f"{expected.width}x{expected.height}" not in description:
+            check(f"describes {vector['name']}", False, description)
+            continue
+        drawn += 1
+
+    expected_count = sum(1 for v in vectors
+                         if v["kind"] == "decode" and "body" in v)
+    check(f"all {expected_count} bodies survive the im4: text form",
+          drawn == expected_count, f"{drawn} did")
+
+    # A body with a subtype byte wrongly in front of it is not a valid
+    # document, which is what makes the two forms distinguishable at all.
+    sample = next(bytes.fromhex(v["body"]) for v in vectors
+                  if v["kind"] == "decode" and "body" in v)
+    wrong = mcoimg.TEXT_PREFIX_V4 + _base91_encode(
+        bytes([mcoimg.SUBTYPE_VERSION_V4]) + sample)
+    png, _ = mcoimg.render(mcoimg.classify(wrong))
+    check("a subtype byte in the text form does not quietly decode",
+          png is None)
+
+
+# basE91, for building the text form. The relay only ever decodes, so this
+# lives in the test rather than in the module it checks.
+_B91 = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        "0123456789!#$%&()*+,./:;<=>?@[]^_`{|}~\"")
+
+
+def _base91_encode(data: bytes) -> str:
+    accumulator = bits = 0
+    out: list[str] = []
+    for byte in data:
+        accumulator |= byte << bits
+        bits += 8
+        if bits > 13:
+            value = accumulator & 8191
+            if value > 88:
+                accumulator >>= 13
+                bits -= 13
+            else:
+                value = accumulator & 16383
+                accumulator >>= 14
+                bits -= 14
+            out.append(_B91[value % 91])
+            out.append(_B91[value // 91])
+    if bits:
+        out.append(_B91[accumulator % 91])
+        if bits > 7 or accumulator > 90:
+            out.append(_B91[accumulator // 91])
+    return "".join(out)
+
 
 def main() -> int:
     if not VECTORS.is_file():

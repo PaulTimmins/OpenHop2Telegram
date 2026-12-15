@@ -1968,10 +1968,20 @@ def render(
         return None, f"{payload.label} image, undecodable (payload is implausibly long)"
     prefix = TEXT_PREFIX_V3 if payload.version == 3 else TEXT_PREFIX_V4
     try:
-        app_payload = base91_decode(payload.text[len(prefix):])
+        decoded = base91_decode(payload.text[len(prefix):])
     except MCOImgError as exc:
         return None, f"{payload.label} image, undecodable ({exc})"
-    return render_app_payload(app_payload, scale=scale)
+
+    # The two text forms are not framed alike, which is easy to get wrong and
+    # produces garbage rather than an error when you do. `im3:` carries a
+    # whole app payload -- subtype byte and all, the same bytes the binary
+    # route sends. `im4:` carries the bare body, starting at the nonce, with
+    # no subtype byte in front of it. Confirmed against the reference codecs:
+    # v3's textFromBody wraps the body in appPayloadWithoutSender first, and
+    # v4's encodes `body` directly.
+    if payload.version == 4:
+        return _render_v4(decoded, scale=scale)
+    return render_app_payload(decoded, scale=scale)
 
 
 # --- The binary channel route -------------------------------------------

@@ -1128,6 +1128,20 @@ class Bridge:
                        else self._channel_idx)
         log.info("tg -> mesh: %s reacted %s to %r (channel %d)",
                  who, mesh_emoji, target.body[:30], channel_idx)
+
+        # A reaction says who reacted by who *sent* it -- neither wire format
+        # carries a reactor's name in its body. On the ordinary send path the
+        # node stamps its own name, so every reaction in the chat would look
+        # like it came from the radio. Build the packet instead, exactly as a
+        # relayed message does, so the Telegram name is the one on the air.
+        sender = self._reaction_sender(update)
+        if sender:
+            failed = await self._send_named(sender, body, channel_idx=channel_idx)
+            if failed is None:
+                return
+            log.warning("Could not send the reaction under %r (%s); falling "
+                        "back to the node's own name", sender, failed)
+
         try:
             async with self._send_lock:
                 result = await mesh.commands.send_chan_msg(channel_idx, body)
@@ -1135,6 +1149,27 @@ class Bridge:
                 log.warning("Mesh send error on reaction: %s", result.payload)
         except Exception as exc:  # noqa: BLE001 - a lost reaction is cosmetic
             log.warning("Failed to send reaction to mesh: %s", exc)
+
+    def _reaction_sender(self, update: dict) -> str:
+        """The name to put on a reaction packet, or "" to let the node name it.
+
+        Built the same way as a relayed message's, so a person's reactions and
+        their messages arrive under one name rather than two.
+        """
+        if not self._raw_send:
+            return ""
+        who = (update.get("user") or {}).get("first_name") or ""
+        bits = []
+        if self._cfg.tg_to_mesh_prefix:
+            bits.append(self._cfg.tg_to_mesh_prefix)
+        if who.strip():
+            bits.append(who.strip())
+        name = " ".join(bits)
+        # The firmware counts bytes, and a name with no room left for the
+        # reaction body would fail to build at all.
+        if not name or _utf8_len(name) + 2 >= grouptext.MAX_TEXT_LEN:
+            return ""
+        return name
 
     def _save_chat_id(self, chat_id: str) -> None:
         """Keep a migrated chat id across restarts.
@@ -1164,8 +1199,13 @@ class Bridge:
         """
         payload = event.payload or {}
         idx = payload.get("channel_idx")
-        if idx != self._channel_idx:
+        # Same routing as text: a bridged channel's pictures belong in its
+        # topic, and the configured channel's in General. Anything else is
+        # not ours to post.
+        bridged = self._topics.by_channel(idx)
+        if bridged is None and idx != self._channel_idx:
             return
+        thread_id = bridged.topic_id if bridged is not None else None
         if payload.get("data_type") != mcoimg.APP_DATA_TYPE:
             log.debug("Channel app data of type %r, which isn't pictures",
                       payload.get("data_type"))
@@ -1197,16 +1237,19 @@ class Bridge:
         caption = f"\U0001F3A8 {who}: {description}" if who else f"\U0001F3A8 {description}"
 
         if png is None:
-            log.info("mesh -> tg: %s (binary)", description)
-            await self._tg.send_message(caption)
+            log.info("mesh -> tg%s: %s (binary)",
+                     f" [{bridged.name}]" if bridged else "", description)
+            await self._tg.send_message(caption, thread_id=thread_id)
             return
 
-        log.info("mesh -> tg: %s from %s, %d byte png (binary)",
+        log.info("mesh -> tg%s: %s from %s, %d byte png (binary)",
+                 f" [{bridged.name}]" if bridged else "",
                  description, who or "?", len(png))
         if hasattr(self._tg, "send_photo"):
-            await self._tg.send_photo(png, caption=caption, filename="pixelart.png")
+            await self._tg.send_photo(png, caption=caption,
+                                      filename="pixelart.png", thread_id=thread_id)
         else:
-            await self._tg.send_message(caption)
+            await self._tg.send_message(caption, thread_id=thread_id)
 
     async def _relay_pixel_art(self, text: str, sender: str,
                                *, thread_id: Optional[int] = None) -> bool:

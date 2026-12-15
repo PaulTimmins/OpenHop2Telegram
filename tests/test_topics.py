@@ -312,6 +312,39 @@ def check_routing() -> None:
                   len(bridge._tg.sent) == before)
             check("their own handlers still run", handled == ["wardrive", "probe"])
 
+            # Pictures arrive as binary app data, not text, and go through a
+            # different handler -- which was dropping everything that was not
+            # the main channel.
+            mcoimg = _load_relay_module("mcoimg")
+            v4_body = bytes.fromhex("00080f22248ee003")   # 16x16, two dots
+
+            def envelope(name: str) -> str:
+                raw = name.encode("utf-8")
+                return (bytes([len(raw)]) + raw
+                        + bytes([mcoimg.SUBTYPE_VERSION_V4]) + v4_body).hex()
+
+            async def picture(idx, name="Ann"):
+                await bridge._on_channel_data(types.SimpleNamespace(payload={
+                    "channel_idx": idx,
+                    "data_type": mcoimg.APP_DATA_TYPE,
+                    "payload": envelope(name),
+                }))
+
+            bridge._tg.photos.clear()
+            await picture(3)
+            check("a picture on a bridged channel reaches its topic",
+                  bridge._tg.photos and bridge._tg.photos[-1][1] == 101,
+                  str(bridge._tg.photos[-1:]))
+
+            await picture(0)
+            check("a picture on the main channel goes to General",
+                  bridge._tg.photos[-1][1] is None)
+
+            before = len(bridge._tg.photos)
+            await picture(7)
+            check("a picture on an unbridged channel is dropped",
+                  len(bridge._tg.photos) == before)
+
             check("every bridged index is watched",
                   bridge._known_channel_idx() == {0, 1, 2, 3, 4},
                   str(bridge._known_channel_idx()))
@@ -409,6 +442,29 @@ def check_routing() -> None:
             check("deleting does not also close it", temp not in bridge._tg.closed)
             check("deleting reports what it did",
                   "deleted the topic" in reply, reply)
+
+            # A reaction says who reacted by who sent it, so the packet has
+            # to carry the Telegram name or every reaction looks like it came
+            # from the radio.
+            update = {"user": {"first_name": "Paul"}}
+            bridge._raw_send = True
+            check("a reaction is sent under the Telegram name",
+                  bridge._reaction_sender(update).endswith("Paul"),
+                  bridge._reaction_sender(update))
+            check("the reaction name matches what a message would carry",
+                  bridge._reaction_sender(update)
+                  == bridge._format_outgoing(
+                      {"from": {"first_name": "Paul"}}, "hi")[0][0],
+                  f"{bridge._reaction_sender(update)!r} vs "
+                  f"{bridge._format_outgoing({'from': {'first_name': 'Paul'}}, 'hi')[0][0]!r}")
+
+            bridge._raw_send = False
+            check("without raw send the node names it",
+                  bridge._reaction_sender(update) == "")
+
+            bridge._raw_send = True
+            check("an anonymous reaction falls back to the node",
+                  bridge._reaction_sender({}) in ("", bridge._cfg.tg_to_mesh_prefix))
 
             # A reaction carries no thread id, so the only way back to the
             # right channel is what was written down when the message came in.
